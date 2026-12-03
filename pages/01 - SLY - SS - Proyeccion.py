@@ -1,13 +1,3 @@
-"""
-SLY | PROYECCIONES DE ANALISTAS
-Precio objetivo mínimo / promedio / máximo y cantidad de analistas por acción (fuente: Yahoo Finance vía yfinance, gratis).
-
-requirements.txt:  streamlit  pandas  numpy  yfinance  matplotlib  lxml  requests
-
-Cómo se usa: elegís un lote -> "ACTUALIZAR Y ACUMULAR" (o "TODO") -> filtrás, ordenás y bajás el CSV.
-Los precios objetivo son opiniones de analistas, no predicciones ni recomendaciones. Los datos de Yahoo pueden tener
-retraso o errores, y no todos los tickers tienen cobertura (ETFs, cripto y small caps suelen no tener objetivo).
-"""
 import math
 import time
 import zlib
@@ -19,11 +9,9 @@ import streamlit as st
 
 try:
     import yfinance as yf
-except Exception:  # la app avisa en pantalla; el modo demo funciona igual
+except Exception:
     yf = None
 
-# ───────────────────────────── Universo ─────────────────────────────
-# Tus ~500 tickers (los de tu script de opciones) ...
 TICKERS_BASE = [
     "AAL", "AAP", "AAPL", "AAPU", "ABBV", "ABCL", "ABEV", "ABNB", "ABSI", "ABT", "ACN", "ACWI", "ADBE",
     "ADI", "ADM", "ADP", "AFRM", "AGNT", "AIQ", "ALAB", "AMAT", "AMC", "AMD", "AMGN", "AMZN", "AMZU", "AMZY",
@@ -62,7 +50,6 @@ TICKERS_BASE = [
     "VTV", "VUG", "VWO", "VXUS", "VYM", "VZ", "WBD", "WFC", "WM", "WMT", "WST", "XLE", "XLF", "XLI", "XLK",
     "XLP", "XLRE", "XLV", "XLY", "XOM", "XP", "XPEV", "XYZ", "YBIT", "YINN", "YPF", "ZETA", "ZM",
 ]
-# ... más ~400 adicionales (S&P 500 y otros líderes, ADRs, ETFs). Los que no tengan cobertura quedan como "Sin datos".
 TICKERS_EXTRA = [
     "A", "AA", "ACGL", "ACHR", "ADSK", "AEE", "AEP", "AES", "AFL", "AI", "AIG", "AIZ", "AJG", "AKAM", "ALB",
     "ALGN", "ALL", "ALLE", "AMCR", "AME", "AMP", "AMT", "ANSS", "AON", "AOS", "APA", "APD", "APH", "APTV",
@@ -100,7 +87,6 @@ def universo_base():
 
 
 def sp500_wikipedia():
-    """Opcional: lista actual del S&P 500 desde Wikipedia (si la red lo permite)."""
     import requests
     from io import StringIO
     r = requests.get("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies", headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
@@ -109,7 +95,6 @@ def sp500_wikipedia():
     return [str(s).replace(".", "-") for s in tb["Symbol"]]
 
 
-# ───────────────────────────── Datos ─────────────────────────────
 def _num(x):
     try:
         v = float(x)
@@ -119,7 +104,6 @@ def _num(x):
 
 
 def traer_yahoo(tk, reintentos=3):
-    """Una fila por ticker. Usa .info (trae mínimo, máximo, promedio, mediana y cantidad de analistas)."""
     err = ""
     for k in range(reintentos):
         try:
@@ -131,7 +115,7 @@ def traer_yahoo(tk, reintentos=3):
             lo, hi = _num(info.get("targetLowPrice")), _num(info.get("targetHighPrice"))
             me, md = _num(info.get("targetMeanPrice")), _num(info.get("targetMedianPrice"))
             n = info.get("numberOfAnalystOpinions")
-            if me is None and lo is None and hi is None:       # respaldo: tabla de objetivos
+            if me is None and lo is None and hi is None:
                 try:
                     apt = t.analyst_price_targets or {}
                     lo, hi, me, md = _num(apt.get("low")), _num(apt.get("high")), _num(apt.get("mean")), _num(apt.get("median"))
@@ -192,7 +176,6 @@ def traer_lote(lista, demo, workers=6, barra=None):
     return filas, errs
 
 
-# ───────────────────────────── App ─────────────────────────────
 def main():
     st.set_page_config(page_title="SLY Proyecciones", layout="wide")
     st.title("SLY · Proyecciones de analistas")
@@ -239,7 +222,6 @@ def main():
             st.error("No está instalado yfinance.")
         else:
             barra = st.progress(0.0, text="Empezando...")
-            # de a 100 para no saturar a Yahoo
             for k in range(0, len(objetivo), 100):
                 filas, errs = traer_lote(objetivo[k:k + 100], demo, workers, barra)
                 for f in filas:
@@ -258,8 +240,14 @@ def main():
     con = int((df["Cobertura"] == "Sí").sum()) if len(df) else 0
     c3.metric("Con objetivo de analistas", con)
     c4.metric("Errores", len(S.err))
+    if S.err:
+        from collections import Counter
+        top = Counter(S.err.values()).most_common(3)
+        st.error("Errores de Yahoo (%d). Los más comunes: " % len(S.err) + " | ".join("%s (x%d)" % (m, n) for m, n in top))
+        with st.expander("Detalle de tickers con error (%d)" % len(S.err), expanded=df.empty):
+            st.dataframe(pd.DataFrame(sorted(S.err.items()), columns=["Ticker", "Error"]), use_container_width=True)
     if df.empty:
-        st.info("👈 Elegí un lote y apretá ACTUALIZAR Y ACUMULAR.")
+        st.info("👈 Elegí un lote y apretá ACTUALIZAR Y ACUMULAR. Si todo da error, mandame el texto del error de arriba.")
         return
 
     st.subheader("Filtros")
@@ -318,9 +306,6 @@ def main():
             ax.legend(loc="upper center", ncol=2, fontsize=8, frameon=False, bbox_to_anchor=(0.5, -0.25))
             fig.tight_layout()
             st.pyplot(fig)
-    if S.err:
-        with st.expander("Tickers con error (%d)" % len(S.err)):
-            st.dataframe(pd.DataFrame(sorted(S.err.items()), columns=["Ticker", "Error"]), use_container_width=True)
 
 
 if __name__ == "__main__":
