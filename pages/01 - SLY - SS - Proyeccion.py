@@ -125,6 +125,8 @@ def traer_yahoo(tk, reintentos=3):
         try:
             t = yf.Ticker(tk)
             info = t.info or {}
+            if len(info) <= 2 and not info.get("currentPrice") and not info.get("regularMarketPrice"):
+                raise RuntimeError("Yahoo no devolvió datos (bloqueo/límite de consultas o ticker inexistente)")
             px = _num(info.get("currentPrice")) or _num(info.get("regularMarketPrice")) or _num(info.get("previousClose"))
             lo, hi = _num(info.get("targetLowPrice")), _num(info.get("targetHighPrice"))
             me, md = _num(info.get("targetMeanPrice")), _num(info.get("targetMedianPrice"))
@@ -142,7 +144,7 @@ def traer_yahoo(tk, reintentos=3):
                         MarketCap=_num(info.get("marketCap")))
         except Exception as e:
             err = str(e)[:100]
-            time.sleep(1.2 * (k + 1))
+            time.sleep(2.0 * (k + 1))
     raise RuntimeError(err or "sin respuesta")
 
 
@@ -220,7 +222,7 @@ def main():
         lote_size = st.number_input("Tamaño de lote:", 20, 300, 100, 10)
         n_lotes = (len(univ) + int(lote_size) - 1) // int(lote_size)
         lote = st.selectbox("Seleccionar lote:", list(range(n_lotes)), format_func=lambda x: "Lote %d" % (x + 1))
-        workers = st.slider("Consultas en paralelo", 1, 12, 6, help="Si Yahoo da errores 429 (demasiadas consultas), bajalo.")
+        workers = st.slider("Consultas en paralelo", 1, 12, 3, help="Si Yahoo da errores 429 (demasiadas consultas), bajalo.")
         b1 = st.button("🚀 ACTUALIZAR Y ACUMULAR (lote)", type="primary")
         b2 = st.button("⏩ TODO el universo (tarda varios minutos)")
         if st.button("🗑️ Limpiar memoria"):
@@ -288,6 +290,11 @@ def main():
     cols = ["Ticker", "Nombre", "Sector", "Precio", "Min", "Prom", "Mediana", "Max", "Analistas", "Recomendacion",
             "Upside_min_%", "Upside_prom_%", "Upside_max_%", "Dispersion_%"]
     st.subheader("Resultados (%d)" % len(v))
+    if len(v) == 0:
+        sin = int((df["Cobertura"] != "Sí").sum())
+        st.warning("0 resultados. Consultados: %d, sin objetivo de analistas: %d, con error: %d. Si casi todos están 'sin datos' o con error, "
+                   "Yahoo está bloqueando: bajá las consultas en paralelo a 1-2, usá lotes de 20-50 y actualizá yfinance (>=0.2.58). "
+                   "También probá bajar el mínimo de analistas a 0." % (len(df), sin, len(S.err)))
     st.dataframe(v[cols].reset_index(drop=True), use_container_width=True, height=520,
                  column_config={"Precio": st.column_config.NumberColumn(format="%.2f"), "Min": st.column_config.NumberColumn("Mínimo", format="%.2f"),
                                 "Prom": st.column_config.NumberColumn("Promedio", format="%.2f"), "Mediana": st.column_config.NumberColumn(format="%.2f"),
