@@ -166,6 +166,15 @@ def last_bar_is_open(df, tf, now=None):
     return False
 
 
+def regime_array(close, p):
+    """+1 = EMA rapida > EMA lenta (alcista), -1 = bajista, 0 = sin dato (menos velas que la EMA lenta)."""
+    c = pd.Series(np.asarray(close, dtype=float))
+    ef, es = ema(c, p["ema_fast"]).to_numpy(), ema(c, p["ema_slow"]).to_numpy()
+    reg = np.where(ef > es, 1, np.where(ef < es, -1, 0))
+    reg[: p["ema_slow"] - 1] = 0
+    return reg
+
+
 def find_crosses(mf, p):
     """Todos los cruces MACD/señal. 'valido' = el MACD estaba sobre el umbral en el cruce."""
     macd = mf["macd"].to_numpy()
@@ -179,6 +188,9 @@ def find_crosses(mf, p):
     dn = (macd < sig) & (prev_m >= prev_s) & warm
     pct = macd / close * 100
     ok = (macd >= p["thr_abs"]) if p["thr_mode"] == "abs" else (pct >= p["thr_pct"])
+    reg = regime_array(close, p)
+    if p.get("use_ema_filter"):
+        ok = ok & (((reg == 1) & up) | ((reg == -1) & dn))
     pos = np.where(up | dn)[0]
     return pd.DataFrame({
         "fecha": mf.index[pos],
@@ -186,6 +198,7 @@ def find_crosses(mf, p):
         "macd": macd[pos],
         "macd_pct": pct[pos],
         "valido": ok[pos],
+        "regimen": np.where(reg[pos] == 1, "alcista", np.where(reg[pos] == -1, "bajista", "sin dato")),
         "pos": pos,
     })
 
@@ -214,9 +227,16 @@ def scan_tf(df, tf, p):
         r = cr.iloc[-1]
         last = {"fecha": r["fecha"], "tipo": r["tipo"], "macd": float(r["macd"]),
                 "macd_pct": float(r["macd_pct"]), "bars_since": int(n - 1 - r["pos"])}
-    return {"n": n, "last": last, "close": float(mf["close"].iloc[-1]),
+    rg = int(regime_array(mf["close"].to_numpy(), p)[-1])
+    return {"n": n, "last": last, "regime": rg, "close": float(mf["close"].iloc[-1]),
             "macd_now": float(mf["macd"].iloc[-1]), "hist_now": float(mf["hist"].iloc[-1]),
             "dropped_open": dropped}
+
+
+def regime_text(res):
+    if res is None:
+        return "n/d"
+    return {1: "▲ Alcista", -1: "▼ Bajista", 0: "sin dato EMA"}[res["regime"]]
 
 
 def cell_text(res, window, show_old):
@@ -250,6 +270,7 @@ def build_matrix(raw, tf_sel, p, window, show_old):
             item = raw.get(tf, {}).get(s)
             res = scan_tf(item["df"], tf, p) if item else None
             row[TFS[tf]["label"]] = cell_text(res, window, show_old)
+            row["EMA " + TFS[tf]["label"]] = regime_text(res)
             rec = is_recent(res, window)
             recent[tf] = rec
             conf += int(rec)
@@ -323,6 +344,10 @@ def history_stats(raw, tf, p):
 # ─────────────────────────────────────────────
 def color_cells(val):
     s = str(val)
+    if s == "▲ Alcista":
+        return "background-color: #E8F5E9; color: #2E7D32;"
+    if s == "▼ Bajista":
+        return "background-color: #FFEBEE; color: #C62828;"
     if s.startswith("▲") and "(antiguo)" not in s:
         return "background-color: #C8E6C9; color: #1B5E20; font-weight: bold;"
     if s.startswith("▼") and "(antiguo)" not in s:
@@ -364,6 +389,11 @@ def main():
         slow = st.number_input("Lenta", min_value=3, max_value=200, value=26)
         sig = st.number_input("Señal", min_value=2, max_value=50, value=9)
 
+        st.subheader("Régimen EMA (descripción)")
+        ema_fast = st.number_input("EMA rápida", min_value=2, max_value=500, value=52)
+        ema_slow = st.number_input("EMA lenta", min_value=3, max_value=1000, value=260)
+        use_ema_filter = st.checkbox("Además, exigir que el cruce sea a favor del régimen (▲ solo en alcista, ▼ solo en bajista)", value=False)
+
         st.subheader("Condición del cruce")
         cross_type = st.selectbox("Tipo de cruce", ["Alcista", "Bajista", "Ambos"], index=0)
         thr_mode = st.radio("El umbral se mide en", ["Unidades de precio", "% del precio"], index=0)
@@ -379,7 +409,8 @@ def main():
     p = {"fast": int(fast), "slow": int(slow), "sig": int(sig), "use_dema": bool(use_dema),
          "thr_mode": "abs" if thr_mode == "Unidades de precio" else "pct",
          "thr_abs": float(thr_abs), "thr_pct": float(thr_pct), "cross_type": cross_type,
-         "closed_only": bool(closed_only), "warmup": max(60, int(slow) * 2 + int(sig))}
+         "closed_only": bool(closed_only),
+         "ema_fast": int(ema_fast), "ema_slow": max(int(ema_slow), int(ema_fast) + 1), "use_ema_filter": bool(use_ema_filter), "warmup": max(60, int(slow) * 2 + int(sig))}
 
     if clear:
         ss["raw"] = {}
@@ -452,12 +483,12 @@ def main():
                 st.info("Ningún activo cumple los filtros actuales.")
 
             st.subheader(f"📋 Matriz de cruces ({len(df_f)} de {len(df_m)} activos cargados)")
-            cols_show = ["Activo", "Sector"] + labels + ["Confluencia", "Precio"]
+            cols_show = ["Activo", "Sector"] + labels + ["EMA " + l for l in labels] + ["Confluencia", "Precio"]
             st.dataframe(style_map(df_f[cols_show].style, color_cells), use_container_width=True, height=600)
             st.download_button("⬇️ Descargar CSV", df_f[cols_show].to_csv(index=False).encode("utf-8"),
                                file_name="sly_macd_cross.csv", mime="text/csv")
             st.caption("▲ cruce alcista · ▼ cruce bajista · «hace Nv» = N velas atrás · MACD = valor de la línea MACD en el cruce. "
-                       "Verde/rojo = reciente; gris = antiguo.")
+                       "Verde/rojo = reciente; gris = antiguo. Columnas «EMA …» = régimen actual de cada temporalidad: ▲ si la EMA rápida está sobre la lenta, ▼ si está debajo; «sin dato EMA» si hay menos velas que la EMA lenta.")
 
     # ───────── TAB 2: AUDITORIA ─────────
     with tab2:
@@ -486,7 +517,7 @@ def main():
                     fwd = (c.shift(-h) / c - 1) * 100
                     cr[f"Ret {h}v %"] = fwd.to_numpy()[cr["pos"].to_numpy()]
                 cr = cr.drop(columns=["pos"]).iloc[::-1].head(40)
-                cr = cr.rename(columns={"fecha": "Fecha", "tipo": "Tipo", "macd": "MACD", "macd_pct": "MACD % precio", "valido": "Válido"})
+                cr = cr.rename(columns={"fecha": "Fecha", "tipo": "Tipo", "macd": "MACD", "macd_pct": "MACD % precio", "valido": "Válido", "regimen": "Régimen EMA"})
                 st.markdown("**Últimos cruces (los más recientes primero)** — «Válido» = MACD sobre el umbral en el cruce.")
                 st.dataframe(cr.round(3), use_container_width=True)
                 st.download_button("⬇️ CSV de cruces", cr.to_csv(index=False).encode("utf-8"),
@@ -541,7 +572,9 @@ def main():
 3. **Cruce alcista:** MACD pasa de ≤ señal a > señal en esa vela. **Cruce bajista:** al revés.
 4. **Cruce válido:** el MACD en la vela del cruce es ≥ umbral (por defecto −10 en unidades de precio; al ser un número
    absoluto, pesa distinto en una acción de USD 5 que en una de USD 500: podés cambiarlo a «% del precio»).
-5. **Reciente:** el cruce ocurrió en las últimas N velas cerradas.
+5. **Régimen EMA (descripción):** EMA 52 vs EMA 260 sobre los cierres de cada temporalidad. Rápida sobre lenta = alcista; debajo = bajista.
+   Si el activo tiene menos velas que la EMA lenta, se marca «sin dato EMA» (no se asume nada). Opcionalmente se puede exigir que el cruce sea a favor del régimen.
+6. **Reciente:** el cruce ocurrió en las últimas N velas cerradas.
 
 **Velas cerradas:** por defecto la vela en curso se ignora, porque un cruce a mitad de semana puede desaparecer al cierre.
 
