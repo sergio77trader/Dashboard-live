@@ -1,14 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-SLY | MACD ALPHA IN + FUERZA  (Streamlit · Cripto KuCoin)
+SLY | ALPHA IN (TradingView) + MACD  (Streamlit · Cripto KuCoin)
 
-Traduce el "ALPHA IN" de tu SLY RSI PRO al MACD PRO y lo combina con "MACD ganando fuerza":
-  ALPHA IN  = el oscilador cruza su nivel de control al alza CON volumen institucional (Z-score > umbral)
-              RSI PRO:  RSI suavizado cruza 50   |   MACD PRO: linea MACD (DEMA 12/26) cruza 0
-  FUERZA    = el histograma (MACD - señal) sube N velas seguidas (y la linea MACD tambien),
-              marcada como "bajo 0" (MACD < 0, recuperandose) o "sobre 0" (MACD > 0, acelerando)
-Temporalidades: 1D · 12H · 4H · 1H (velas nativas de KuCoin, sin resampleo).
-Base de datos y estructura: tus monitores cripto (ccxt + KuCoin, spot /USDT, lotes, session_state).
+Calcula EXACTAMENTE lo que tu Pine "SLY - RSI PRO: Institutional Momentum" marca como ALPHA IN:
+  RSI(14) -> suavizado DEMA(5) -> cruza 50 al alza  Y  volumen con Z-score(20) > 1.5
+y, en cada alerta, te dice si el MACD PRO (DEMA 12/26/9) viene subiendo y si esta bajo o sobre 0.
+Temporalidades: 1D · 12H · 4H · 1H. Sin parametros que completar: todo viene de tu Pine.
 Informacion educativa, no es recomendacion de inversion.
 """
 import time
@@ -121,8 +118,13 @@ def fetch_ohlcv(sym, tf, demo=False):
 
 
 # ─────────────────────────────────────────────
-# MOTOR (MACD PRO + volumen Z, como tu Pine RSI PRO)
+# MOTOR (valores fijos = los de tu Pine)
 # ─────────────────────────────────────────────
+RSI_LEN, SMOOTH, VOL_LEN, VOL_TH = 14, 5, 20, 1.5   # RSI PRO
+M_FAST, M_SLOW, M_SIG = 12, 26, 9                    # MACD PRO (DEMA)
+WINDOW = 3                                           # ALPHA IN "reciente" = ultimas 3 velas cerradas
+
+
 def ema(s, n):
     return s.ewm(span=n, adjust=False).mean()
 
@@ -132,10 +134,12 @@ def dema(s, n):
     return 2 * e1 - ema(e1, n)
 
 
-def atr_wilder(df, n=14):
-    pc = df["close"].shift(1)
-    tr = pd.concat([df["high"] - df["low"], (df["high"] - pc).abs(), (df["low"] - pc).abs()], axis=1).max(axis=1)
-    return tr.ewm(alpha=1 / n, adjust=False).mean()
+def rsi_wilder(close, n=14):
+    d = close.diff()
+    ag = d.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
+    al = (-d.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
+    rsi = 100 - 100 / (1 + ag / al.replace(0, np.nan))
+    return rsi.where(al != 0, 100.0)
 
 
 def last_bar_is_open(df, tf, now=None):
@@ -143,127 +147,83 @@ def last_bar_is_open(df, tf, now=None):
     return df.index[-1] + pd.Timedelta(hours=TF_MAP[tf]["hours"]) > now
 
 
-def regime_array(close, ef, es):
-    c = pd.Series(np.asarray(close, dtype=float))
-    a, b = ema(c, ef).to_numpy(), ema(c, es).to_numpy()
-    reg = np.where(a > b, 1, np.where(a < b, -1, 0))
-    reg[: es - 1] = 0  # sin historial suficiente: sin dato
-    return reg
-
-
-def compute(df, p):
-    """Todas las series y señales, vela por vela (sin mirar al futuro)."""
+def compute(df):
+    """Misma logica del Pine: rsi_smooth cruza 50 al alza y vol_z > 1.5. Mas el estado del MACD PRO."""
     close = df["close"].astype(float)
-    ma = dema if p["use_dema"] else ema
-    macd = ma(close, p["fast"]) - ma(close, p["slow"])
-    sig = ema(macd, p["sig"])
-    hist = macd - sig
-    # Z-score de volumen: igual que ta.sma / ta.stdev (desvio poblacional) de Pine
+    rsi_s = dema(rsi_wilder(close, RSI_LEN), SMOOTH)
     v = df["vol"].astype(float)
-    vm = v.rolling(p["vol_len"]).mean()
-    vs = v.rolling(p["vol_len"]).std(ddof=0)
-    volz = (v - vm) / vs.replace(0, np.nan)
-    vol_ok = volz > p["vol_th"]
-
-    if p["alpha_mode"] == "cero":
-        cross = (macd > 0) & (macd.shift(1) <= 0)
-    else:
-        cross = (macd > sig) & (macd.shift(1) <= sig.shift(1))
-    alpha = cross & vol_ok
-
-    # FUERZA: histograma y linea MACD suben N velas seguidas, con avance minimo medido en ATR
-    n = p["n_up"]
-    h_up = (hist.diff() > 0).astype(int).rolling(n).sum() == n
-    m_up = (macd.diff() > 0).astype(int).rolling(n).sum() == n
-    atr = atr_wilder(df)
-    adv = (hist - hist.shift(n)) >= p["min_adv"] * atr
-    strength = h_up & m_up & adv
-    if p["need_above_sig"]:
-        strength = strength & (hist > 0)
-    # racha: cuantas velas seguidas lleva la fuerza activa
-    grp = (~strength).cumsum()
-    streak = strength.groupby(grp).cumsum().where(strength, 0)
-    zone = np.where(macd < 0, "bajo", "sobre")
-    out = pd.DataFrame({"close": close, "macd": macd, "signal": sig, "hist": hist, "volz": volz,
-                        "cross": cross, "alpha": alpha, "strength": strength, "streak": streak.astype(int),
-                        "zone": zone}, index=df.index)
-    out["reg"] = regime_array(close.to_numpy(), p["ema_fast"], p["ema_slow"])
-    return out
+    vz = (v - v.rolling(VOL_LEN).mean()) / v.rolling(VOL_LEN).std(ddof=0).replace(0, np.nan)  # ta.stdev = desvio poblacional
+    cross = (rsi_s > 50) & (rsi_s.shift(1) <= 50)
+    alpha = cross & (vz > VOL_TH)
+    macd = dema(close, M_FAST) - dema(close, M_SLOW)
+    sig = ema(macd, M_SIG)
+    up = macd.diff() > 0
+    dn = macd.diff() < 0
+    # racha de velas seguidas subiendo (+) o bajando (-)
+    g_up = (~up).cumsum(); g_dn = (~dn).cumsum()
+    streak = up.groupby(g_up).cumsum() - dn.groupby(g_dn).cumsum()
+    return pd.DataFrame({"close": close, "rsi": rsi_s, "volz": vz, "alpha": alpha, "macd": macd,
+                         "signal": sig, "hist": macd - sig, "streak": streak.astype(int)}, index=df.index)
 
 
-def scan_tf(df, tf, p):
+def macd_text(r):
+    k = r["streak"]
+    zona = "bajo 0" if r["macd"] < 0 else "sobre 0"
+    if k > 0:
+        return f"MACD ↑ {k}v {zona}"
+    if k < 0:
+        return f"MACD ↓ {-k}v {zona}"
+    return f"MACD = {zona}"
+
+
+def scan_tf(df, tf):
     if df is None or len(df) < 120:
         return None
     d = df
-    dropped = False
-    if p["closed_only"] and last_bar_is_open(d, tf):
+    if last_bar_is_open(d, tf):      # ignora la vela en formacion
         d = d.iloc[:-1]
-        dropped = True
     if len(d) < 120:
         return None
-    f = compute(d, p)
+    f = compute(d)
     n = len(f)
-    al_pos = np.where(f["alpha"].to_numpy())[0]
-    since = int(n - 1 - al_pos[-1]) if len(al_pos) else None
-    last = f.iloc[-1]
-    return {"n": n, "alpha_since": since, "alpha_recent": since is not None and since <= p["window"] - 1,
-            "alpha_volz": float(f["volz"].iloc[al_pos[-1]]) if len(al_pos) else None,
-            "strength": bool(last["strength"]), "streak": int(last["streak"]), "zone": last["zone"],
-            "macd": float(last["macd"]), "volz_now": None if pd.isna(last["volz"]) else float(last["volz"]),
-            "regime": int(last["reg"]), "close": float(last["close"]), "dropped_open": dropped}
+    pos = np.where(f["alpha"].to_numpy())[0]
+    since = int(n - 1 - pos[-1]) if len(pos) else None
+    recent = since is not None and since <= WINDOW - 1
+    # estado del MACD en la vela de la ultima alerta (la que se muestra)
+    ref = f.iloc[pos[-1]] if len(pos) else None
+    now = f.iloc[-1]
+    return {"since": since, "recent": recent, "close": float(now["close"]), "rsi": float(now["rsi"]),
+            "volz_alert": float(ref["volz"]) if ref is not None else None,
+            "macd_now": macd_text(now), "macd_up": int(now["streak"]) > 0}
 
 
 def cell_text(r):
     if r is None:
         return "n/d"
-    parts = []
-    if r["alpha_recent"]:
-        s = r["alpha_since"]
-        parts.append("ALPHA IN ahora" if s == 0 else f"ALPHA IN hace {s}v")
-    if r["strength"]:
-        parts.append(f"FUERZA↑ {r['zone']} 0 ({r['streak']}v)")
-    return " · ".join(parts) if parts else "—"
+    if not r["recent"]:
+        return "—"
+    w = "ALPHA IN ahora" if r["since"] == 0 else f"ALPHA IN hace {r['since']}v"
+    return f"{w} · {r['macd_now']}"
 
 
-def regime_text(r):
-    if r is None:
-        return "n/d"
-    return {1: "▲ Alcista", -1: "▼ Bajista", 0: "sin dato EMA"}[r["regime"]]
-
-
-def active(r, cond):
-    if r is None:
-        return False
-    return {"ALPHA IN reciente": r["alpha_recent"],
-            "FUERZA (cualquiera)": r["strength"],
-            "FUERZA sobre 0": r["strength"] and r["zone"] == "sobre",
-            "FUERZA bajo 0": r["strength"] and r["zone"] == "bajo",
-            "ALPHA IN o FUERZA": r["alpha_recent"] or r["strength"]}[cond]
-
-
-def build_matrix(raw, tf_sel, p):
+def build_matrix(raw, tf_sel):
     syms = sorted({s for tf in tf_sel for s in raw.get(tf, {})})
     rows = []
     for s in syms:
-        row = {"Activo": s.replace("/USDT", ""), "_sym": s, "Sector": get_crypto_sector(s)}
-        res = {}
-        score = 0
+        row = {"Activo": s.replace("/USDT", ""), "Sector": get_crypto_sector(s)}
+        n_alpha = n_up = 0
+        price = None
         for tf in tf_sel:
             item = raw.get(tf, {}).get(s)
-            r = scan_tf(item["df"], tf, p) if item else None
-            res[tf] = r
+            r = scan_tf(item["df"], tf) if item else None
             row[tf] = cell_text(r)
-            row["EMA " + tf] = regime_text(r)
-            if r is not None:
-                score += int(r["alpha_recent"]) * 2 + int(r["strength"])
-        row["Puntaje"] = score
-        row["_res"] = res
-        price = None
-        for tf in ("1D", "4H", "12H", "1H"):
-            r = res.get(tf)
             if r:
-                price = r["close"]
-                break
+                price = price if price is not None else r["close"]
+                if r["recent"]:
+                    n_alpha += 1
+                    n_up += int(r["macd_up"])
+        row["TF con ALPHA IN"] = n_alpha
+        row["…con MACD subiendo"] = n_up
         row["Precio"] = price
         rows.append(row)
     return pd.DataFrame(rows)
@@ -275,30 +235,27 @@ def build_matrix(raw, tf_sel, p):
 HORIZ = (5, 10, 20)
 
 
-def history_stats(raw, tf, p):
-    """Que paso despues de ALPHA IN y despues del INICIO de la fuerza, comparado con TODAS las velas."""
-    keys = ["alpha", "f_sobre", "f_bajo", "all"]
+def history_stats(raw, tf):
+    keys = ["alpha", "alpha_up", "alpha_dn", "all"]
     acc = {k: [[] for _ in HORIZ] for k in keys}
     for s, item in raw.get(tf, {}).items():
         d = item["df"]
-        if p["closed_only"] and len(d) and last_bar_is_open(d, tf):
+        if len(d) and last_bar_is_open(d, tf):
             d = d.iloc[:-1]
         if len(d) < 150:
             continue
-        f = compute(d, p)
+        f = compute(d)
         c = f["close"]
-        onset = f["strength"] & ~f["strength"].shift(1, fill_value=False)  # 1 evento por racha: sin solapar
-        masks = {"alpha": f["alpha"].to_numpy(),
-                 "f_sobre": (onset & (f["zone"] == "sobre")).to_numpy(),
-                 "f_bajo": (onset & (f["zone"] == "bajo")).to_numpy(),
-                 "all": (np.arange(len(f)) >= 60)}
+        a = f["alpha"].to_numpy()
+        up = (f["streak"] > 0).to_numpy()
+        masks = {"alpha": a, "alpha_up": a & up, "alpha_dn": a & ~up, "all": np.arange(len(f)) >= 60}
         for k, h in enumerate(HORIZ):
             fwd = (c.shift(-h) / c - 1).to_numpy()
             for key, m in masks.items():
                 v = fwd[m]
                 acc[key][k].append(v[~np.isnan(v)])
-    names = {"alpha": "ALPHA IN", "f_sobre": "Inicio FUERZA↑ sobre 0",
-             "f_bajo": "Inicio FUERZA↑ bajo 0", "all": "TODAS las velas"}
+    names = {"alpha": "ALPHA IN (todas)", "alpha_up": "ALPHA IN con MACD subiendo",
+             "alpha_dn": "ALPHA IN con MACD NO subiendo", "all": "TODAS las velas"}
     rows = []
     for key in keys:
         row = {"Situación": names[key]}
@@ -318,16 +275,10 @@ def history_stats(raw, tf, p):
 # ─────────────────────────────────────────────
 def color_cells(val):
     s = str(val)
-    if s == "▲ Alcista":
-        return "background-color: #E8F5E9; color: #2E7D32;"
-    if s == "▼ Bajista":
-        return "background-color: #FFEBEE; color: #C62828;"
-    if "ALPHA IN" in s:
+    if "ALPHA IN" in s and "MACD ↑" in s:
         return "background-color: #2E7D32; color: white; font-weight: bold;"
-    if "FUERZA↑ sobre" in s:
-        return "background-color: #C8E6C9; color: #1B5E20; font-weight: bold;"
-    if "FUERZA↑ bajo" in s:
-        return "background-color: #FFF9C4; color: #7A5C00; font-weight: bold;"
+    if "ALPHA IN" in s:
+        return "background-color: #FFE0B2; color: #7A3E00; font-weight: bold;"
     return ""
 
 
@@ -339,18 +290,18 @@ def style_map(styler, fn, subset=None):
 # INTERFAZ
 # ─────────────────────────────────────────────
 def main():
-    st.set_page_config(layout="wide", page_title="SLY | MACD ALPHA IN + FUERZA")
+    st.set_page_config(layout="wide", page_title="SLY | ALPHA IN + MACD")
     st.markdown(CSS, unsafe_allow_html=True)
     ss = st.session_state
     ss.setdefault("raw", {})
     ss.setdefault("errors", [])
     ss.setdefault("crypto_list", [])
 
-    st.title("🛡️ SLY | MACD ALPHA IN + FUERZA (1D · 12H · 4H · 1H)")
+    st.title("🛡️ SLY | ALPHA IN (RSI PRO) + MACD · 1D · 12H · 4H · 1H")
 
     with st.sidebar:
         st.header("⚙️ Radar Cripto")
-        demo = st.checkbox("Modo demo (datos sintéticos, sin conexión)", value=False)
+        demo = st.checkbox("Modo demo (datos sintéticos)", value=False)
         tf_sel = st.multiselect("Temporalidades", TF_ORDER, default=TF_ORDER)
 
         if st.button("📡 Sincronizar Mercado KuCoin"):
@@ -373,37 +324,7 @@ def main():
             total = (len(ss["crypto_list"]) // int(lote)) + 1
             batch_idx = st.selectbox("Lote:", range(total), format_func=lambda x: f"Lote {x + 1}")
             go = st.button("🚀 ACTUALIZAR Y ACUMULAR", type="primary")
-
-        st.subheader("MACD PRO")
-        use_dema = st.checkbox("DEMA (zero-lag) como tu Pine", value=True)
-        fast = st.number_input("Rápida", 2, 100, 12)
-        slow = st.number_input("Lenta", 3, 200, 26)
-        sig = st.number_input("Señal", 2, 50, 9)
-
-        st.subheader("ALPHA IN")
-        alpha_mode = st.selectbox("Cruce del MACD", ["Cruza 0 al alza (como RSI cruza 50)", "Cruza su señal al alza"])
-        vol_th = st.number_input("Umbral Z-score de volumen", 0.0, 6.0, 1.5, 0.1)
-        vol_len = st.number_input("Ventana del Z-score (velas)", 5, 200, 20)
-
-        st.subheader("FUERZA (MACD ganando fuerza)")
-        n_up = st.number_input("Velas seguidas subiendo", 2, 10, 3)
-        min_adv = st.number_input("Avance mínimo del histograma (en ATR)", 0.0, 2.0, 0.15, 0.05)
-        need_above_sig = st.checkbox("Exigir MACD sobre su señal (histograma > 0)", value=False)
-
-        st.subheader("Régimen EMA (descripción)")
-        ema_fast = st.number_input("EMA rápida", 2, 500, 52)
-        ema_slow = st.number_input("EMA lenta", 3, 1000, 260)
-
-        st.subheader("Lectura")
-        window = st.slider("ALPHA IN 'reciente' = últimas N velas", 1, 10, 3)
-        closed_only = st.checkbox("Solo velas cerradas (ignora la vela en curso)", value=True)
         clear = st.button("🗑️ Limpiar memoria")
-
-    p = {"fast": int(fast), "slow": int(slow), "sig": int(sig), "use_dema": bool(use_dema),
-         "alpha_mode": "cero" if alpha_mode.startswith("Cruza 0") else "senal",
-         "vol_th": float(vol_th), "vol_len": int(vol_len), "n_up": int(n_up), "min_adv": float(min_adv),
-         "need_above_sig": bool(need_above_sig), "ema_fast": int(ema_fast),
-         "ema_slow": max(int(ema_slow), int(ema_fast) + 1), "window": int(window), "closed_only": bool(closed_only)}
 
     if clear:
         ss["raw"] = {}
@@ -432,32 +353,21 @@ def main():
     raw = ss["raw"]
     if ss["errors"]:
         with st.expander(f"⚠️ {len(ss['errors'])} descargas fallidas (ver detalle)"):
-            st.dataframe(pd.DataFrame(ss["errors"], columns=["Activo", "Temporalidad", "Motivo"]),
-                         use_container_width=True)
+            st.dataframe(pd.DataFrame(ss["errors"], columns=["Activo", "Temporalidad", "Motivo"]), use_container_width=True)
 
-    tab1, tab2, tab3 = st.tabs(["📋 Señales", "🔍 Auditoría y evidencia", "ℹ️ Cómo se calcula y de dónde sale"])
+    tab1, tab2, tab3 = st.tabs(["📋 ALPHA IN", "🔍 Auditoría y evidencia", "ℹ️ Cómo se calcula"])
 
-    # ───────── TAB 1 ─────────
     with tab1:
         if not any(raw.values()):
             st.info("👈 Sincronice mercado, elija un lote y presione ACTUALIZAR Y ACUMULAR.")
         else:
             tf_show = [t for t in TF_ORDER if t in tf_sel and t in raw]
-            dm = build_matrix(raw, tf_show, p)
-            c1, c2, c3 = st.columns(3)
-            req = c1.multiselect("Exigir la condición en:", tf_show, default=[])
-            cond = c2.selectbox("Condición", ["ALPHA IN o FUERZA", "ALPHA IN reciente", "FUERZA (cualquiera)",
-                                              "FUERZA sobre 0", "FUERZA bajo 0"])
-            reg_f = c3.selectbox("Régimen EMA exigido (en las TF elegidas)", ["Cualquiera", "Alcista", "Bajista"])
-            mask = pd.Series(True, index=dm.index)
-            for t in req:
-                mask &= dm["_res"].apply(lambda d, t=t: active(d.get(t), cond))
-                if reg_f != "Cualquiera":
-                    want = 1 if reg_f == "Alcista" else -1
-                    mask &= dm["_res"].apply(lambda d, t=t: bool(d.get(t)) and d[t]["regime"] == want)
-            if not req:
-                mask &= dm["Puntaje"] > 0
-            dff = dm[mask].sort_values(["Puntaje", "Activo"], ascending=[False, True])
+            dm = build_matrix(raw, tf_show)
+            only_up = st.checkbox("Mostrar solo ALPHA IN con MACD subiendo", value=False)
+            dff = dm[dm["TF con ALPHA IN"] > 0]
+            if only_up:
+                dff = dff[dff["…con MACD subiendo"] > 0]
+            dff = dff.sort_values(["…con MACD subiendo", "TF con ALPHA IN", "Activo"], ascending=[False, False, True])
 
             st.subheader("📊 RESUMEN POR SECTOR")
             if len(dff):
@@ -466,23 +376,17 @@ def main():
                 for i, r in summ.iterrows():
                     with cols[i % 3]:
                         st.markdown(f"<div class='sector-box'><div class='sector-title'>{r['Sector']}: {len(r['Activo'])}</div>"
-                                    f"<div style='font-size:0.85em;'>{', '.join(r['Activo'])}</div></div>",
-                                    unsafe_allow_html=True)
+                                    f"<div style='font-size:0.85em;'>{', '.join(r['Activo'])}</div></div>", unsafe_allow_html=True)
             else:
-                st.info("Ningún activo cumple los filtros actuales.")
-
-            show_ema = st.checkbox("Mostrar columnas de régimen EMA", value=True)
-            cols_show = ["Activo", "Sector"] + tf_show + (["EMA " + t for t in tf_show] if show_ema else []) + ["Puntaje", "Precio"]
-            st.subheader(f"📋 Matriz ({len(dff)} de {len(dm)} activos cargados)")
-            st.dataframe(style_map(dff[cols_show].style, color_cells, subset=tf_show + (["EMA " + t for t in tf_show] if show_ema else [])),
-                         use_container_width=True, height=600)
+                st.info("Ningún activo tiene ALPHA IN reciente (últimas 3 velas cerradas) en el lote cargado.")
+            st.subheader(f"📋 Activos con ALPHA IN ({len(dff)} de {len(dm)} cargados)")
+            cols_show = ["Activo", "Sector"] + tf_show + ["TF con ALPHA IN", "…con MACD subiendo", "Precio"]
+            st.dataframe(style_map(dff[cols_show].style, color_cells, subset=tf_show), use_container_width=True, height=600)
             st.download_button("⬇️ Descargar CSV", dff[cols_show].to_csv(index=False).encode("utf-8"),
-                               file_name="sly_macd_alpha.csv", mime="text/csv")
-            st.caption("ALPHA IN = MACD cruza al alza con volumen Z-score sobre el umbral · FUERZA↑ = histograma y MACD subiendo N velas seguidas "
-                       "(entre paréntesis, cuántas llevan) · «bajo 0» = MACD negativo recuperándose, «sobre 0» = MACD positivo acelerando · "
-                       "Puntaje = 2 por cada ALPHA IN reciente + 1 por cada FUERZA activa.")
+                               file_name="sly_alpha_in.csv", mime="text/csv")
+            st.caption("Verde = ALPHA IN con el MACD subiendo · naranja = ALPHA IN pero el MACD no sube · «MACD ↑ 4v bajo 0» = la línea MACD lleva 4 velas "
+                       "seguidas subiendo y sigue negativa · «hace 2v» = la alerta fue hace 2 velas cerradas.")
 
-    # ───────── TAB 2 ─────────
     with tab2:
         if not any(raw.values()):
             st.info("Cargue lotes para auditar.")
@@ -496,29 +400,27 @@ def main():
             d = item["df"]
             st.markdown(f"**Fuente:** {item['fuente']}  \n**Descargado:** {item['bajado']}  \n"
                         f"**Velas:** {len(d)} · **Desde:** {d.index[0]} · **Hasta:** {d.index[-1]} (UTC)")
-            if p["closed_only"] and last_bar_is_open(d, tf):
-                st.caption("La última vela está en formación y se ignora (opción «Solo velas cerradas»).")
+            if last_bar_is_open(d, tf):
+                st.caption("La última vela está en formación y se ignora.")
                 d = d.iloc[:-1]
             if len(d) < 120:
                 st.warning("Pocas velas para calcular de forma confiable.")
             else:
-                f = compute(d, p)
+                f = compute(d)
                 ev = f[f["alpha"]].copy()
                 c = f["close"]
                 for h in HORIZ:
                     ev[f"Ret {h}v %"] = ((c.shift(-h) / c - 1) * 100)[ev.index]
                 st.markdown("**ALPHA IN anteriores** (más recientes primero)")
-                evs = ev[["close", "macd", "volz"] + [f"Ret {h}v %" for h in HORIZ]].iloc[::-1].head(30)
-                st.dataframe(evs.rename(columns={"close": "Cierre", "macd": "MACD", "volz": "Vol Z"}).round(3),
-                             use_container_width=True)
+                evs = ev[["close", "rsi", "volz", "macd", "streak"] + [f"Ret {h}v %" for h in HORIZ]].iloc[::-1].head(30)
+                st.dataframe(evs.rename(columns={"close": "Cierre", "rsi": "RSI suav.", "volz": "Vol Z", "macd": "MACD",
+                                                 "streak": "Racha MACD"}).round(3), use_container_width=True)
                 st.markdown("**Últimas 15 velas con el cálculo**")
-                st.dataframe(f.tail(15)[["close", "macd", "signal", "hist", "volz", "cross", "alpha", "strength", "streak", "zone"]].round(4),
-                             use_container_width=True)
-
+                st.dataframe(f.tail(15).round(4), use_container_width=True)
             st.divider()
             tf_h = st.selectbox("Evidencia histórica en", [t for t in TF_ORDER if t in raw], key="tf_hist")
-            st.markdown(f"**¿Qué pasó después de las señales?** (todos los activos cargados en {tf_h}: {len(raw[tf_h])})")
-            hs = history_stats(raw, tf_h, p)
+            st.markdown(f"**¿Qué pasó después de un ALPHA IN?** (todos los activos cargados en {tf_h}: {len(raw[tf_h])})")
+            hs = history_stats(raw, tf_h)
 
             def _paint(df):
                 out = pd.DataFrame("", index=df.index, columns=df.columns)
@@ -534,39 +436,26 @@ def main():
 
             fmt = {c: "{:.1f}" for c in hs.columns if c.startswith(("%", "Prom", "Med"))}
             st.dataframe(hs.style.apply(_paint, axis=None).format(fmt), use_container_width=True)
-            st.caption("Verde/rojo = 5 puntos o más mejor/peor que «TODAS las velas» (solo si N ≥ 30). La fuerza cuenta 1 evento por racha. "
-                       "KuCoin entrega máx. 1000 velas: en 1H son ~41 días y en 4H ~166 días, por eso N puede ser chico. "
-                       "En cripto la tendencia de fondo infla los % de suba. Tasa de acierto no es rentabilidad. El pasado no garantiza el futuro.")
+            st.caption("Verde/rojo = 5 puntos o más mejor/peor que «TODAS las velas» (solo si N ≥ 30). KuCoin entrega máx. 1000 velas "
+                       "(1H ≈ 41 días), por eso N suele ser chico. Tasa de acierto no es rentabilidad. El pasado no garantiza el futuro.")
 
-    # ───────── TAB 3 ─────────
     with tab3:
         st.markdown("""
-### Cómo se calcula
+### Qué calcula (igual que tu Pine «SLY - RSI PRO: Institutional Momentum»)
+1. `RSI(14)` de los cierres → suavizado con `DEMA(5)` (`2·EMA − EMA(EMA)`).
+2. `Z-score de volumen = (volumen − media de 20 velas) / desvío de 20 velas`.
+3. **ALPHA IN** = el RSI suavizado pasa de ≤ 50 a > 50 **y** el Z-score de esa vela es mayor a 1.5.
 
-**ALPHA IN en tu RSI PRO (el original):** `RSI suavizado (DEMA 5)` cruza **50** al alza **y** el volumen de esa misma vela
-tiene un *Z-score* mayor a 1.5, donde `Z = (volumen − media de 20 velas) / desvío de 20 velas`.
-Es decir: el RSI pasa de bajo a sobre su nivel de control, y esa vela tuvo volumen inusualmente alto respecto de las últimas 20.
-
-**ALPHA IN en esta app (MACD PRO):** el mismo esquema, cambiando el oscilador.
-1. `MACD = DEMA(cierre, 12) − DEMA(cierre, 26)` · `Señal = EMA(MACD, 9)` · `Histograma = MACD − Señal`
-2. Cruce: la línea MACD pasa de ≤ 0 a > 0 (el equivalente del 50 del RSI). Opcionalmente, que cruce su señal.
-3. Volumen: Z-score de 20 velas > 1.5 (editable). Sin volumen alto, el cruce no cuenta.
-
-**FUERZA (MACD ganando fuerza):** el histograma sube N velas seguidas **y** la línea MACD también,
-con un avance mínimo medido en ATR para descartar movimientos mínimos.
-- **bajo 0:** el MACD sigue negativo pero cada vez menos (recuperándose).
-- **sobre 0:** el MACD es positivo y acelera.
-Entre paréntesis ves cuántas velas lleva la racha.
-
-**Régimen EMA (descripción):** EMA 52 vs EMA 260 de cada temporalidad. ▲ si la rápida está sobre la lenta. «sin dato EMA» si hay menos velas que la lenta.
+### Qué agrega
+- Cuando hay ALPHA IN (en las últimas 3 velas cerradas), cada celda dice si el **MACD PRO** (DEMA 12/26, señal 9) viene subiendo:
+  **«MACD ↑ 4v bajo 0»** = la línea MACD lleva 4 velas seguidas subiendo y sigue negativa; **«sobre 0»** = es positiva; **↓** = viene bajando.
 
 ### De dónde sale la información
-- **Universo:** todos los pares spot `/USDT` activos de KuCoin (botón *Sincronizar*), sin apalancados (3L/3S), stablecoins ni perpetuos. Igual que tus otros monitores.
-- **Velas:** `ccxt.kucoin().fetch_ohlcv(par, timeframe, limit=1000)`, en 1d, 12h, 4h y 1h nativos. Cada descarga guarda hora y fuente (pestaña Auditoría).
-- **Volumen:** el volumen del par en KuCoin (en moneda base), no el volumen agregado de todo el mercado.
-- **Vela en formación:** por defecto se ignora, porque una señal a mitad de vela puede desaparecer al cierre.
-- **Límites:** KuCoin entrega 1000 velas por pedido. Los pares nuevos tienen poco historial. Un fallo de una temporalidad no afecta a las otras y se lista en «descargas fallidas».
+- Pares spot `/USDT` activos de KuCoin (sin 3L/3S, stablecoins ni perpetuos), por lotes, igual que tus monitores.
+- Velas nativas `1d`, `12h`, `4h`, `1h` con `ccxt.kucoin().fetch_ohlcv(limit=1000)`. Volumen = el del par en KuCoin.
+- La vela en formación se ignora, porque una alerta a mitad de vela puede desaparecer al cierre.
 
+**Diferencias con TradingView:** TradingView usa el volumen del exchange que tengas en el gráfico y su historial completo; aquí son 1000 velas de KuCoin, así que el Z-score y el RSI pueden diferir levemente, sobre todo en las primeras velas. Verificá con tu gráfico en KuCoin.
 Información educativa, no es recomendación de inversión.
 """)
 
