@@ -68,6 +68,8 @@ VARIANTS = {
 PERIODS = {"Diseño (≤2017)": (None, "2017-12-31"), "Validación (2018–2023)": ("2018-01-01", "2023-12-31"),
            "Reservado (≥2024)": ("2024-01-01", None)}
 MIN_N = 30
+LEVERAGED = {"LABU", "SOXL", "SOXS", "FAZ", "FAS", "TNA", "TQQQ", "SQQQ", "UPRO", "SPXS", "SPXL", "YINN", "TMF", "SVXY",
+             "TECL", "FNGU", "BITX", "SETH", "TSLL", "NVDL", "AMZU", "SSO", "UGL"}   # ETFs apalancados / inversos / volatilidad
 
 
 # ============================== MOTOR ==============================
@@ -128,7 +130,7 @@ def indicators(x):
     entry = (flip & (hist > hist.shift(1)) & (rs > rs.shift(1))).fillna(False)     # autorizado siempre (como tu Pine)
     xmacd = ((hist.shift(1) >= 0) & (hist < 0)).fillna(False)                       # ta.crossunder(macd, señal)
     zone = np.where(c < e260, 1, np.where(c < e52, 2, 3))
-    return pd.DataFrame({"entry": entry, "xmacd": xmacd, "zone": zone, "atr": atr_wilder(h, l, c)}, index=x.index)
+    return pd.DataFrame({"entry": entry, "xmacd": xmacd, "zone": zone, "atr": atr_wilder(h, l, c), "hist": hist}, index=x.index)
 
 
 def simulate(x, ind, variant):
@@ -137,17 +139,19 @@ def simulate(x, ind, variant):
     idx = x.index
     o, h, l, c = (x[col].to_numpy(float) for col in ("Open", "High", "Low", "Close"))
     atr, zon = ind["atr"].to_numpy(), ind["zone"].to_numpy()
+    hst = ind["hist"].to_numpy()
     ent, ext = ind["entry"].to_numpy(), ind["xmacd"].to_numpy()
     llow = pd.Series(l).rolling(int(k)).min().to_numpy() if kind == "struct" else None
     trades, pos, p_in, p_out, e_i, sig_i, stop = [], False, False, False, None, None, np.nan
+    seen = False
     n = len(idx)
 
     def close_trade(i, px, why):
-        trades.append(_trade(idx, o, c, e_i, i, sig_i, zon, px, why, stop=stop))
+        trades.append(_trade(idx, o, c, e_i, i, sig_i, zon, px, why, stop=stop, seen=seen))
 
     for i in range(n):
         if p_in:                                                  # entrada pendiente: se llena a la apertura
-            pos, e_i, p_in = True, i, False
+            pos, e_i, p_in, seen = True, i, False, False
             if kind == "atr_fix" or kind == "atr_trail":
                 stop = o[i] - k * atr[sig_i]
             elif kind == "struct":
@@ -163,6 +167,8 @@ def simulate(x, ind, variant):
             close_trade(i, min(o[i], stop), "stop")
             pos, p_out, stop = False, False, np.nan
         if pos:                                                   # cierre de la vela: actualizar trailing y evaluar salida
+            if hst[i] >= 0:
+                seen = True
             if kind == "atr_trail":
                 stop = max(stop, c[i] - k * atr[i])
             elif kind == "struct" and not np.isnan(llow[i]):
@@ -172,12 +178,12 @@ def simulate(x, ind, variant):
         if not pos and not p_in and ent[i]:
             p_in, sig_i = True, i
     if pos:
-        trades.append(_trade(idx, o, c, e_i, n - 1, sig_i, zon, c[-1], "abierta", closed=False))
+        trades.append(_trade(idx, o, c, e_i, n - 1, sig_i, zon, c[-1], "abierta", closed=False, seen=seen))
     return trades
 
 
-def _trade(idx, o, c, i0, i1, sig_i, zon, px_out, why, closed=True, stop=np.nan):
-    return {"gap_ent": float((o[i0] / c[sig_i] - 1) * 100), "gap_sal": float((px_out / c[i1 - 1] - 1) * 100) if i1 > 0 else np.nan,
+def _trade(idx, o, c, i0, i1, sig_i, zon, px_out, why, closed=True, stop=np.nan, seen=False):
+    return {"hist_pos": bool(seen), "gap_ent": float((o[i0] / c[sig_i] - 1) * 100), "gap_sal": float((px_out / c[i1 - 1] - 1) * 100) if i1 > 0 else np.nan,
             "nivel_stop": None if stop != stop else float(stop), "zona": 0 if sig_i < EMA_S else int(zon[sig_i]), "señal": idx[sig_i], "entrada": idx[i0],
             "salida": idx[i1] if closed else None, "px_ent": float(o[i0]), "px_sal": float(px_out),
             "velas": int(i1 - i0), "cerrada": closed, "motivo": why}
@@ -345,6 +351,8 @@ def main():
         comm = st.checkbox("Descontar comisión 0,1% por lado", value=False)
         sectors = ["Todos"] + sorted(set(SECTOR_OF.values()) | {"OTROS"})
         sector = st.selectbox("Sector", sectors)
+        no_lev = st.checkbox("Excluir ETFs apalancados/inversos", value=True,
+                             help="LABU, SOXL, SOXS, FAZ, TNA, TQQQ, SQQQ, TMF, YINN, etc.: pierden valor por decaimiento y no son comparables con acciones.")
         unlock = st.checkbox("🔓 Mostrar período RESERVADO", value=False,
                              help="Usalo UNA sola vez, cuando ya hayas elegido qué stop te interesa con diseño y validación. "
                                   "Si lo mirás varias veces y ajustás, deja de ser una prueba limpia.")
@@ -387,6 +395,8 @@ def main():
         return
 
     A = pd.DataFrame(ss.trades)
+    if no_lev:
+        A = A[~A.ticker.isin(LEVERAGED)]
     if sector != "Todos":
         A = A[A.sector == sector]
     A = A.assign(ret=returns(A, 0.1 if comm else 0.0))
@@ -399,6 +409,12 @@ def main():
                  f"variantes probadas: **{len(VARIANTS)}** (cada una cuenta como una prueba)")
         if not unlock:
             st.info("🔒 El período RESERVADO está oculto. Elegí primero tu candidato con Diseño y Validación.")
+        S0 = C[C.variante == list(VARIANTS)[0]]
+        if len(S0):
+            nz = S0[~S0.hist_pos]
+            st.caption(f"Diagnóstico S0: {len(nz)/len(S0)*100:.1f}% de las operaciones nunca tuvieron histograma MACD ≥ 0 mientras estuvieron abiertas "
+                       f"(sin ese paso previo no puede darse el cruce bajista; retorno medio de ese grupo: {nz.ret.mean():.2f}% vs "
+                       f"{S0[S0.hist_pos].ret.mean():.2f}% del resto).")
         vt = variant_table(C, pers)
         show_df(vt, hide_index=True, height=520, column_config=NUMCFG)
         st.download_button("⬇ CSV", vt.to_csv(index=False).encode("utf-8-sig"), "sly_lab_stops.csv", "text/csv")
@@ -434,7 +450,7 @@ def main():
             W[col] = W[col].map(fmt_date)
         W["zona"] = W["zona"].map(lambda z: ZN[z])
         show_df(W[["ticker", "sector", "zona", "señal", "entrada", "salida", "px_ent", "px_sal", "ret", "gap_ent", "gap_sal",
-                   "nivel_stop", "velas", "motivo"]].rename(columns={"px_ent": "Px ent.", "px_sal": "Px sal.", "ret": "Ret %",
+                   "nivel_stop", "hist_pos", "velas", "motivo"]].rename(columns={"hist_pos": "Hist MACD ≥0 alguna vez", "px_ent": "Px ent.", "px_sal": "Px sal.", "ret": "Ret %",
                    "gap_ent": "Gap entrada %", "gap_sal": "Gap/caída última vela %", "nivel_stop": "Nivel stop"}),
                 hide_index=True, height=560)
         st.caption("Cómo leerla: «Gap/caída última vela» ≈ −90% en una sola vela suele ser un dato malo (split sin ajustar, ticker "
