@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """
 SLY · LABORATORIO DE STOPS (acciones, semanal, por lotes)
 
@@ -538,30 +539,59 @@ def main():
             mp = st.number_input("Máximo de posiciones simultáneas", 5, 100, 40, 1)
             mw = st.number_input("Tope por posición (% del capital)", 2.0, 50.0, 10.0, 1.0)
         S0c = C[(C.variante == list(VARIANTS)[0]) & C.path.notna()]
+        # Inicio de la simulación: primer año con al menos MIN_TICK acciones distintas operando (antes hay pocas
+        # sobrevivientes y la curva no representa una cartera diversificada)
+        MIN_TICK = 100
+        yr = S0c.groupby(S0c["entrada"].dt.year)["ticker"].nunique()
+        ok_years = yr[yr >= MIN_TICK]
+        y0 = int(ok_years.index[0]) if len(ok_years) else int(yr.index[0]) if len(yr) else 1900
+        S0c = S0c[S0c["entrada"] >= pd.Timestamp(f"{y0}-01-01")]
         rows, curves = [], {}
+        spy = ss.bench.get("SPY")
         for per in pers:
             P = in_period(S0c, per)
             if len(P) < 50:
                 continue
+            sims = {}
             for name, mode in (("Riesgo fijo (3×ATR)", "riesgo"), ("Peso igual", "igual")):
                 eq, info = portfolio_sim(P, cap, rk, int(mp), mw, 0.1 if comm else 0.0, mode)
-                rows.append({"Período": per, "Cartera": name, **equity_stats(eq), **info})
-                curves[(per, name)] = eq
-            spy = ss.bench.get("SPY")
-            if spy is not None and len(P):
-                wk = pd.date_range(P["entrada"].min(), P["salida"].max(), freq="7D")
-                sp = spy.reindex(wk, method="ffill").dropna()
+                sims[name] = (eq, info)
+            lo = max(e.index[0] for e, _ in sims.values())
+            sp = None
+            if spy is not None:
+                sp = spy.reindex(pd.date_range(lo, max(e.index[-1] for e, _ in sims.values()), freq="7D"), method="ffill").dropna()
                 if len(sp) > 10:
-                    rows.append({"Período": per, "Cartera": "SPY comprar y mantener", **equity_stats(sp / sp.iloc[0] * cap)})
+                    lo = max(lo, sp.index[0])
+                else:
+                    sp = None
+            for name, (eq, info) in sims.items():
+                e2 = eq[eq.index >= lo]
+                e2 = e2 / e2.iloc[0] * cap
+                rows.append({"Período": per, "Cartera": name, **equity_stats(e2), **info})
+                curves[(per, name)] = e2
+            if sp is not None:
+                sp = sp[sp.index >= lo]
+                s2 = sp / sp.iloc[0] * cap
+                rows.append({"Período": per, "Cartera": "SPY comprar y mantener", **equity_stats(s2)})
+                curves[(per, "SPY")] = s2
         if rows:
             show_df(pd.DataFrame(rows), hide_index=True, column_config={c_: st.column_config.NumberColumn(format="%.2f") for c_ in
                     ["Retorno total %", "Retorno anual %", "Drawdown máx. %", "Calmar", "Volat. anual %", "Retorno/Volat.", "Años", "posiciones medias"]})
             for per in pers:
                 cs = {n: curves[(p_, n)] for (p_, n) in curves if p_ == per}
                 if cs:
-                    st.caption(f"Curva de capital · {per}")
-                    st.line_chart(pd.DataFrame(cs))
-            st.caption("Orden de prioridad fijo: con más señales que lugares libres entran primero las de menor ATR/precio. "
+                    st.caption(f"Curva de capital (escala logarítmica) · {per}")
+                    df_c = pd.DataFrame(cs)
+                    try:
+                        import altair as alt
+                        lg = df_c.reset_index().melt("index", var_name="Cartera", value_name="Capital")
+                        st.altair_chart(alt.Chart(lg).mark_line().encode(
+                            x=alt.X("index:T", title=None), y=alt.Y("Capital:Q", scale=alt.Scale(type="log"), title="Capital (log)"),
+                            color="Cartera:N"), use_container_width=True)
+                    except Exception:
+                        st.line_chart(np.log10(df_c))
+            st.caption(f"Ventana común: la simulación arranca en {y0} (primer año con ≥{MIN_TICK} acciones operando) y SPY se compara en el mismo tramo. "
+                       "Orden de prioridad fijo: con más señales que lugares libres entran primero las de menor ATR/precio. "
                        "Las pérdidas por huecos (−40 a −55% en una vela) no se evitan con ningún stop semanal: el tamaño por riesgo "
                        "limita el daño a que sean posiciones chicas, pero el cálculo asume que se pierde la distancia 3×ATR, y un hueco puede pasarla. "
                        "Sesgo de supervivencia: tickers de hoy. Informativo, no es recomendación de inversión.")
