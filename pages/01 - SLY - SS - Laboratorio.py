@@ -69,7 +69,7 @@ PERIODS = {"Diseño (≤2017)": (None, "2017-12-31"), "Validación (2018–2023)
            "Reservado (≥2024)": ("2024-01-01", None)}
 MIN_N = 30
 LEVERAGED = {"LABU", "SOXL", "SOXS", "FAZ", "FAS", "TNA", "TQQQ", "SQQQ", "UPRO", "SPXS", "SPXL", "YINN", "TMF", "SVXY",
-             "TECL", "FNGU", "BITX", "SETH", "TSLL", "NVDL", "AMZU", "SSO", "UGL"}   # ETFs apalancados / inversos / volatilidad
+             "TECL", "FNGU", "BITX", "SETH", "TSLL", "NVDL", "AMZU", "SSO", "UGL", "VIXY", "SH", "PSQ", "TBT", "TBF"}   # ETFs apalancados / inversos / volatilidad
 
 
 # ============================== MOTOR ==============================
@@ -352,7 +352,7 @@ def main():
         sectors = ["Todos"] + sorted(set(SECTOR_OF.values()) | {"OTROS"})
         sector = st.selectbox("Sector", sectors)
         no_lev = st.checkbox("Excluir ETFs apalancados/inversos", value=True,
-                             help="LABU, SOXL, SOXS, FAZ, TNA, TQQQ, SQQQ, TMF, YINN, etc.: pierden valor por decaimiento y no son comparables con acciones.")
+                             help="LABU, SOXL, SOXS, FAZ, TNA, TQQQ, SQQQ, TMF, YINN, VIXY, SH, PSQ, TBT, etc.: pierden valor por decaimiento y no son comparables con acciones.")
         unlock = st.checkbox("🔓 Mostrar período RESERVADO", value=False,
                              help="Usalo UNA sola vez, cuando ya hayas elegido qué stop te interesa con diseño y validación. "
                                   "Si lo mirás varias veces y ajustás, deja de ser una prueba limpia.")
