@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """
 SLY · LABORATORIO DE HIPOTESIS (ciclo 2 · acciones)
 
@@ -463,7 +464,7 @@ def h1_returns(Pm, comm, spy="SPY", n=SMA_M):
     return pd.Series(out), on
 
 
-def h2_returns(Pm, comm, top=TOP_DEC, min_elig=MIN_ELIG, filt=None):
+def h2_returns(Pm, comm, top=TOP_DEC, min_elig=MIN_ELIG, filt=None, side="top"):
     """Momentum 12-1 mensual: se compra el decil superior (igual peso) al cierre del mes t y se mantiene un mes.
     Rotación y costos: se vende lo que sale y se compra lo que entra. filt: Series bool (True = invertir)."""
     c = comm / 100.0
@@ -484,7 +485,7 @@ def h2_returns(Pm, comm, top=TOP_DEC, min_elig=MIN_ELIG, filt=None):
             prev = set()
             continue
         k = max(int(round(len(s) * top)), 5)
-        sel = set(s.nlargest(k).index)
+        sel = set((s.nlargest(k) if side == "top" else s.nsmallest(k)).index)
         if prev:
             f = 1 - len(sel & prev) / k
             cost, tr = 2 * f * c, f
@@ -498,13 +499,27 @@ def h2_returns(Pm, comm, top=TOP_DEC, min_elig=MIN_ELIG, filt=None):
     return pd.Series(rets), pd.Series(turn), pd.Series(nelig)
 
 
+def ew_returns(Pm, min_elig=MIN_ELIG):
+    """Referencia: TODAS las acciones elegibles del mes, igual peso, sin costos. Absorbe el sesgo de supervivencia del universo:
+    lo que una selección (momentum) rinde por encima de esto es la parte que no se explica por 'haber elegido sobrevivientes'."""
+    score = Pm.shift(1) / Pm.shift(12) - 1
+    nxt = Pm.shift(-1) / Pm - 1
+    out = {}
+    for i in range(12, len(Pm) - 1):
+        ok = score.iloc[i].notna() & Pm.iloc[i].notna()
+        if ok.sum() < min_elig:
+            continue
+        out[Pm.index[i + 1]] = nxt.iloc[i][ok].fillna(0).mean()
+    return pd.Series(out)
+
+
 def eq_to_monthly_returns(eq):
     m = eq.groupby(eq.index.to_period("M")).last()
     return m.pct_change().dropna()
 
 
 # ---------- estadística mensual ----------
-def stats_m(r, bench=None):
+def stats_m(r, bench=None, ew=None):
     r = r.dropna()
     if len(r) < 12:
         return {}
@@ -520,6 +535,11 @@ def stats_m(r, bench=None):
         ex = (r - bench.reindex(r.index)).dropna()
         if len(ex) > 12 and ex.std() > 0:
             out["t exceso vs SPY"] = ex.mean() / (ex.std() / np.sqrt(len(ex)))
+    if ew is not None:
+        ex = (r - ew.reindex(r.index)).dropna()
+        if len(ex) > 12 and ex.std() > 0:
+            out["Exceso vs EW % anual"] = ex.mean() * 12 * 100
+            out["t exceso vs EW"] = ex.mean() / (ex.std() / np.sqrt(len(ex)))
     return out
 
 
@@ -549,7 +569,7 @@ def show_df(df, **kw):
         st.dataframe(df, use_container_width=True, **kw)
 
 
-NUMF = ["Retorno anual %", "Drawdown máx. %", "Volat. anual %", "Retorno/Volat.", "Calmar", "t exceso vs SPY", "Rotación mensual"]
+NUMF = ["Retorno anual %", "Drawdown máx. %", "Volat. anual %", "Retorno/Volat.", "Calmar", "t exceso vs SPY", "Exceso vs EW % anual", "t exceso vs EW", "Rotación mensual"]
 
 
 def main():
@@ -629,6 +649,10 @@ def main():
     R["H2 · Momentum 12-1 (decil superior)"] = h2
     h2f, turnf, _ = h2_returns(Pm.drop(columns=["SPY"]), c_, filt=on_d)
     R["H2+F · Momentum con filtro de tendencia"] = h2f
+    ew = ew_returns(Pm.drop(columns=["SPY"]))
+    R["EW · todas las acciones elegibles (referencia)"] = ew
+    lo_, _, _ = h2_returns(Pm.drop(columns=["SPY"]), c_, side="bottom")
+    R["Diagnóstico · decil inferior de momentum"] = lo_
 
     A = pd.DataFrame(ss.trades)
     A = A[A.cerrada & (A.zona > 0) & ~A.ticker.isin(LEVERAGED) & A.path.notna()]
@@ -656,7 +680,8 @@ def main():
             rc = cut(r, per, start)
             if len(rc) < 24:
                 continue
-            row = {"Período": per, "Estrategia": name, **stats_m(rc, None if name.startswith("SPY") else spy_r)}
+            is_ref = name.startswith(("SPY", "EW"))
+            row = {"Período": per, "Estrategia": name, **stats_m(rc, None if name.startswith("SPY") else spy_r, None if is_ref else ew)}
             if name.startswith("H2 ·"):
                 row["Rotación mensual"] = float(turn.reindex(rc.index).mean())
             if name.startswith("H2+F"):
@@ -687,11 +712,13 @@ def main():
                     st.line_chart(np.log10(df_c))
     st.markdown("""
 **Cómo leerlo.** El criterio de éxito se fijó antes de mirar: una hipótesis solo pasa si en **Diseño y Validación** (a) su retorno por unidad de riesgo
-supera a SPY y al benchmark SS y (b) el `t exceso vs SPY` es claramente mayor que 2 en ambos períodos (con tantas pruebas, mejor ≥ 3). Después, y una sola vez, el Reservado.
+supera a SPY y al benchmark SS y (b) el `t exceso vs EW` (y vs SPY) es claramente mayor que 2 en ambos períodos (con tantas pruebas, mejor ≥ 3). Después, y una sola vez, el Reservado.
 
 - **H1** invierte en SPY solo cuando cierra el mes por encima de su media de 10 meses; si no, efectivo (sin rendimiento).
 - **H2** compra el decil con mayor retorno de los últimos 12 meses sin contar el último (momentum 12-1), igual peso, rebalanceo mensual. Costo: 0,1% por lado sobre lo que rota.
 - **H2+F** es H2 pero en efectivo cuando H1 dice «fuera».
+- **EW (referencia)** es el promedio de todas las acciones elegibles: absorbe el sesgo de supervivencia del universo. **Lo que cuenta de H2 es el «Exceso vs EW»**, no el exceso contra SPY.
+- **Decil inferior** es solo un diagnóstico (no es una hipótesis): si el decil superior no rinde más que el inferior, no hay efecto momentum.
 - **H3** usa tu señal SS, pero solo si la acción está en el 20% de mayor momentum 12-1 de la semana de la señal. Misma cartera por riesgo (3×ATR) que la referencia SS.
 - Estadísticas mensuales para todas (el drawdown intramensual no se ve). El `t exceso` ignora autocorrelación: es orientativo.
 
