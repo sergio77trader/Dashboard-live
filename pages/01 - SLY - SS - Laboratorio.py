@@ -11,6 +11,9 @@ Estrategias (largas / efectivo; señal al cierre, ejecución al cierre siguiente
   E2 Donchian 55/20 : compra al romper el máximo de cierres de 55 días; sale al perder el mínimo de 20 días
   E3 RSI(2) en alza : en tendencia alcista (cierre > SMA200), compra si RSI(2) < 10; sale cuando cierra sobre su SMA de 5 días
   E4 Momentum absoluto 12-1 : comprado si el retorno de hace 12 meses a hace 1 mes es positivo
+  E5 Cerca del máximo de 52 semanas : comprado si el cierre está a menos de 10% de su máximo de 252 días
+  E6 Estacional : comprado de noviembre a abril, efectivo de mayo a octubre
+  E7 Volatilidad objetivo : exposición = volatilidad objetivo / volatilidad realizada de 20 días (tope 100%)
 Controles (no son hipótesis): C0 siempre comprado (debe dar diferencia 0) · C1 timing aleatorio (calibra cuánto «ganaría» el azar).
 Períodos: DISEÑO ≤ 2017 · VALIDACIÓN 2018–2023 · RESERVADO ≥ 2024 (oculto: UNA sola vez, solo con una candidata ya elegida).
 Datos: yfinance (precios ajustados). Informativo, no es recomendación de inversión.
@@ -63,7 +66,10 @@ MODES = {
     "Cripto": dict(ppy=365, min_assets=8, per={"Diseño (≤2021)": (None, "2021-12-31"), "Validación (2022–2023)": ("2022-01-01", "2023-12-31"),
                                                "Reservado (≥2024)": ("2024-01-01", None)}),
 }
-STRATS = ["E1 · Tendencia SMA200", "E2 · Donchian 55/20", "E3 · RSI(2) en tendencia alcista", "E4 · Momentum absoluto 12-1"]
+STRATS = ["E1 · Tendencia SMA200", "E2 · Donchian 55/20", "E3 · RSI(2) en tendencia alcista", "E4 · Momentum absoluto 12-1",
+          "E5 · Cerca del máximo de 52 semanas", "E6 · Estacional nov–abr", "E7 · Volatilidad objetivo"]
+TARGET_VOL = {"Acciones": 0.15, "Cripto": 0.60}      # E7: volatilidad anual objetivo (fija, no optimizada)
+NEAR_HIGH = 0.90                                     # E5: comprado si el cierre está a menos de 10% del máximo de 252 días
 CONTROLS = ["C0 · Control siempre comprado", "C1 · Control timing aleatorio"]
 BH = "Comprar y mantener (mismos activos)"
 N_TESTS_PREV = 14
@@ -98,7 +104,7 @@ def state_machine(entry, exit_):
     return pos
 
 
-def positions(c, seed=0):
+def positions(c, seed=0, target=0.15, ppy=252):
     """Posición decidida al cierre de cada día con datos hasta ese día (sin mirar adelante)."""
     out = {}
     s200 = sma(c, SMA_L)
@@ -111,6 +117,11 @@ def positions(c, seed=0):
     out[STRATS[2]] = pd.Series(state_machine(((r2 < RSI_BUY) & up).values, (c > sma(c, SMA_X)).values), index=c.index)
     mom = c.shift(21) / c.shift(252) - 1
     out[STRATS[3]] = (mom > 0).astype(float).where(mom.notna(), 0.0)
+    hi252 = c.rolling(252).max()
+    out[STRATS[4]] = (c >= NEAR_HIGH * hi252).astype(float).where(hi252.notna(), 0.0)
+    out[STRATS[5]] = pd.Series(c.index.month.isin([11, 12, 1, 2, 3, 4]).astype(float), index=c.index)
+    vol = c.pct_change().rolling(20).std() * np.sqrt(ppy)
+    out[STRATS[6]] = (target / vol).clip(upper=1.0).where(vol.notna() & (vol > 0), 0.0)
     out[CONTROLS[0]] = pd.Series(1.0, index=c.index)
     rng = np.random.default_rng(seed)
     blocks = np.repeat(rng.integers(0, 2, len(c) // 20 + 2), 20)[:len(c)]      # bloques de ~20 días, 50% del tiempo
@@ -126,12 +137,12 @@ def strat_returns(c, pos, cost_pct):
     return (eff * ret - cost)
 
 
-def analyze(c, cost_pct, seed):
+def analyze(c, cost_pct, seed, target=0.15, ppy=252):
     c = c.dropna().astype(float)
     c = c[c > 0]
     if len(c) < WARM + 250:
         return None
-    pos = positions(c, seed)
+    pos = positions(c, seed, target, ppy)
     ret = c.pct_change()
     out = {BH: ret.iloc[WARM:]}
     exp = {}
@@ -163,6 +174,23 @@ def t_excess(rs, rb):
     if len(ex) < 24 or ex.std() == 0:
         return np.nan
     return float(ex.mean() / (ex.std() / np.sqrt(len(ex))))
+
+
+def alpha_beta(rs, rb):
+    """Regresión mensual rs = alfa + beta·rb. Devuelve alfa anual %, t(alfa), beta. Mide timing por encima de simplemente tener menos exposición."""
+    m = pd.concat([monthly(rs), monthly(rb)], axis=1).dropna()
+    if len(m) < 24:
+        return np.nan, np.nan, np.nan
+    y, x = m.iloc[:, 0].values, m.iloc[:, 1].values
+    X = np.column_stack([np.ones(len(x)), x])
+    coef, *_ = np.linalg.lstsq(X, y, rcond=None)
+    res = y - X @ coef
+    s2 = res @ res / (len(y) - 2)
+    if s2 < 1e-14:                       # ajuste perfecto (p. ej. el control siempre comprado): el t no tiene sentido
+        return float(coef[0] * 12 * 100), np.nan, float(coef[1])
+    cov = s2 * np.linalg.inv(X.T @ X)
+    se_a = float(np.sqrt(cov[0, 0]))
+    return float(coef[0] * 12 * 100), (float(coef[0] / se_a) if se_a > 0 else np.nan), float(coef[1])
 
 
 def slice_per(df, per):
@@ -208,9 +236,11 @@ def evaluate(panels, exps, mode, pers):
             if not ss_:
                 continue
             frac, med, na = per_asset_frac(ps_panel, pb_panel, ppy)
+            al, ta, be = alpha_beta(sp, bh)
             rows.append({"Período": pname, "Estrategia": k, **ss_,
                          "Δ Retorno/Volat. vs B&H": ss_["Retorno/Volat."] - sb["Retorno/Volat."],
                          "Δ Peor caída (pts)": ss_["Peor caída %"] - sb["Peor caída %"],
+                         "Alfa anual % (ajustado por beta)": al, "t alfa": ta, "Beta vs B&H": be,
                          "t exceso vs B&H": t_excess(sp, bh), "% activos que mejoran": frac, "Δ R/V mediano por activo": med,
                          "Exposición %": float(np.mean([exps[t].get(k, np.nan) for t in exps])) * 100})
             curves[(pname, k)] = (1 + sp.dropna()).cumprod()
@@ -223,11 +253,12 @@ def verdicts(tb, pers_design_val):
         r = tb[(tb["Estrategia"] == k) & (tb["Período"].isin(pers_design_val))]
         if len(r) < len(pers_design_val):
             continue
-        dr, t = r["Δ Retorno/Volat. vs B&H"].values, r["t exceso vs B&H"].values
-        ok_dir = bool((dr > 0).all())
-        v = "FUERTE" if ok_dir and (t >= 3).all() else ("CANDIDATA" if ok_dir and (t >= 2).all() else "NO PASA")
-        out.append({"Estrategia": k, "Δ R/V (Diseño, Valid.)": " / ".join(f"{x:+.2f}" for x in dr),
-                    "t (Diseño, Valid.)": " / ".join(f"{x:+.1f}" for x in t), "Veredicto": v})
+        al, ta, dr = r["Alfa anual % (ajustado por beta)"].values, r["t alfa"].values, r["Δ Retorno/Volat. vs B&H"].values
+        ok_dir = bool((al > 0).all())
+        v = "FUERTE" if ok_dir and (ta >= 3).all() else ("CANDIDATA" if ok_dir and (ta >= 2).all() else "NO PASA")
+        out.append({"Estrategia": k, "Alfa % (Diseño, Valid.)": " / ".join(f"{x:+.1f}" for x in al),
+                    "t alfa (Diseño, Valid.)": " / ".join(f"{x:+.1f}" for x in ta),
+                    "Δ R/V (Diseño, Valid.)": " / ".join(f"{x:+.2f}" for x in dr), "Veredicto": v})
     return pd.DataFrame(out)
 
 
@@ -267,11 +298,11 @@ def download(tickers, period, demo, progress=None, daily365=False):
     return out, fails
 
 
-def scan(tickers, period, demo, cost_pct, progress=None):
+def scan(tickers, period, demo, cost_pct, progress=None, mode="Acciones"):
     data, fails = download(tickers, period, demo, progress)
     res, exps = {}, {}
     for t, c in data.items():
-        a = analyze(c, cost_pct, zlib.crc32(t.encode()))
+        a = analyze(c, cost_pct, zlib.crc32(t.encode()), TARGET_VOL[mode], MODES[mode]["ppy"])
         if a is None:
             fails.append(t)
             continue
@@ -292,7 +323,7 @@ def show_df(df, **kw):
         st.dataframe(df, use_container_width=True, **kw)
 
 
-NUMF = ["Retorno anual %", "Volat. anual %", "Peor caída %", "Retorno/Volat.", "Δ Retorno/Volat. vs B&H", "Δ Peor caída (pts)", "t exceso vs B&H",
+NUMF = ["Alfa anual % (ajustado por beta)", "t alfa", "Beta vs B&H", "Retorno anual %", "Volat. anual %", "Peor caída %", "Retorno/Volat.", "Δ Retorno/Volat. vs B&H", "Δ Peor caída (pts)", "t exceso vs B&H",
         "% activos que mejoran", "Δ R/V mediano por activo", "Exposición %", "Años"]
 
 
@@ -328,20 +359,20 @@ def main():
         lot = universe[ss.next: ss.next + int(size)]
         if lot:
             bar = st.progress(0.0, text=f"Lote {ss.next + 1}–{ss.next + len(lot)} de {n}…")
-            add(scan(lot, period, demo, cost, lambda p: bar.progress(p)))
+            add(scan(lot, period, demo, cost, lambda p: bar.progress(p), mode=mode))
             ss.next += len(lot)
             bar.empty()
     if c2.button("⏩ Escanear todo lo que falta"):
         bar = st.progress(0.0, text="Escaneando…")
         while ss.next < n:
             lot = universe[ss.next: ss.next + int(size)]
-            add(scan(lot, period, demo, cost))
+            add(scan(lot, period, demo, cost, mode=mode))
             ss.next += len(lot)
             bar.progress(min(ss.next / n, 1.0))
         bar.empty()
     if c3.button("🔁 Reintentar fallidos") and ss.fails:
         lot, ss.fails = list(dict.fromkeys(ss.fails)), []
-        add(scan(lot, period, demo, cost))
+        add(scan(lot, period, demo, cost, mode=mode))
     if c4.button("🗑 Reiniciar"):
         ss.res, ss.exps, ss.fails, ss.next = {}, {}, [], 0
         st.rerun()
@@ -354,8 +385,8 @@ def main():
     pers = [p for p in cfg["per"] if unlock or not p.startswith("Reservado")]
     tb, curves = evaluate(panels, ss.exps, mode, pers)
     dv = [p for p in pers if not p.startswith("Reservado")]
-    st.write(f"{len(ss.res)} activos · hipótesis nuevas en este ciclo: **4** (E1–E4) · pruebas acumuladas: **{N_TESTS_PREV + 4}** · "
-             f"umbral de significancia sugerido: t ≥ 3 en Diseño y en Validación")
+    st.write(f"{len(ss.res)} activos · estrategias evaluadas: **{len(STRATS)}** (E1–E{len(STRATS)}) · pruebas acumuladas: **{N_TESTS_PREV + len(STRATS)}** (cada mercado cuenta aparte) · "
+             f"umbral sugerido: t del alfa ≥ 3 en Diseño y en Validación")
     if not unlock:
         st.info("🔒 El período RESERVADO está oculto.")
     if len(tb):
@@ -395,10 +426,11 @@ def main():
                 show_df(pd.DataFrame(rows).sort_values("R/V estrategia", ascending=False), hide_index=True)
     st.markdown("""
 **Cómo leerlo.** El control **C0** (siempre comprado) debe dar diferencia 0 y t vacío/0: valida el motor. El control **C1** (timing aleatorio, mitad del tiempo) muestra cuánto «ganaría» el azar:
-si una estrategia no se separa claramente de C1, no hay señal. «FUERTE» exige Δ retorno/volatilidad > 0 y t ≥ 3 **en Diseño y Validación**; «CANDIDATA», t ≥ 2. Tras eso, y una sola vez, el Reservado.
+si una estrategia no se separa claramente de C1, no hay señal. El veredicto usa el **alfa ajustado por beta**: regresión mensual de la estrategia contra comprar y mantener. Una regla que solo está menos tiempo en el mercado tiene beta baja y alfa ≈ 0 (no es valor de timing, es menos riesgo);
+solo un alfa positivo y significativo indica que la regla acierta cuándo estar adentro. «FUERTE» exige alfa > 0 y t ≥ 3 **en Diseño y Validación**; «CANDIDATA», t ≥ 2. Tras eso, y una sola vez, el Reservado.
 
 Por qué contra comprar y mantener lo mismo: una regla que está parte del tiempo en efectivo casi siempre baja el retorno absoluto; lo que se evalúa es si mejora el retorno por unidad de riesgo y el peor drawdown **sin** perder demasiado retorno.
-Fíjate en «Δ Peor caída (pts)»: positivo = la estrategia cae menos que comprar y mantener.
+«Δ Peor caída (pts)» positivo = cae menos que comprar y mantener: es un beneficio de riesgo real, pero se puede replicar simplemente teniendo parte de la cartera en efectivo; no es ganancia extra.
 
 **Límites.** Mismos activos en ambos lados, pero igual es lista de sobrevivientes (para cripto, monedas que aún existen) · ejecución al cierre siguiente, sin deslizamiento · efectivo sin rendimiento · activos correlacionados: el t-stat es optimista ·
 informativo, no es recomendación de inversión.
