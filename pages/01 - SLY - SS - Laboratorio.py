@@ -1,5 +1,4 @@
 # -*- coding: utf-8 -*-
-# -*- coding: utf-8 -*-
 """
 SLY · LABORATORIO DE STOPS (acciones, semanal, por lotes)
 
@@ -557,20 +556,22 @@ def main():
                 eq, info = portfolio_sim(P, cap, rk, int(mp), mw, 0.1 if comm else 0.0, mode)
                 sims[name] = (eq, info)
             lo = max(e.index[0] for e, _ in sims.values())
+            end_p = PERIODS[per][1]
+            hi = min(pd.Timestamp(end_p), max(e.index[-1] for e, _ in sims.values())) if end_p else max(e.index[-1] for e, _ in sims.values())
             sp = None
             if spy is not None:
-                sp = spy.reindex(pd.date_range(lo, max(e.index[-1] for e, _ in sims.values()), freq="7D"), method="ffill").dropna()
+                sp = spy.reindex(pd.date_range(lo, hi, freq="7D"), method="ffill").dropna()
                 if len(sp) > 10:
                     lo = max(lo, sp.index[0])
                 else:
                     sp = None
             for name, (eq, info) in sims.items():
-                e2 = eq[eq.index >= lo]
+                e2 = eq[(eq.index >= lo) & (eq.index <= hi)]
                 e2 = e2 / e2.iloc[0] * cap
                 rows.append({"Período": per, "Cartera": name, **equity_stats(e2), **info})
                 curves[(per, name)] = e2
             if sp is not None:
-                sp = sp[sp.index >= lo]
+                sp = sp[(sp.index >= lo) & (sp.index <= hi)]
                 s2 = sp / sp.iloc[0] * cap
                 rows.append({"Período": per, "Cartera": "SPY comprar y mantener", **equity_stats(s2)})
                 curves[(per, "SPY")] = s2
@@ -591,7 +592,7 @@ def main():
                     except Exception:
                         st.line_chart(np.log10(df_c))
             st.caption(f"Ventana común: la simulación arranca en {y0} (primer año con ≥{MIN_TICK} acciones operando) y SPY se compara en el mismo tramo. "
-                       "Orden de prioridad fijo: con más señales que lugares libres entran primero las de menor ATR/precio. "
+                       "Cada período se corta en su fecha final (las posiciones abiertas se valúan a mercado), para no regalar semanas en efectivo. Orden de prioridad fijo: con más señales que lugares libres entran primero las de menor ATR/precio. "
                        "Las pérdidas por huecos (−40 a −55% en una vela) no se evitan con ningún stop semanal: el tamaño por riesgo "
                        "limita el daño a que sean posiciones chicas, pero el cálculo asume que se pierde la distancia 3×ATR, y un hueco puede pasarla. "
                        "Sesgo de supervivencia: tickers de hoy. Informativo, no es recomendación de inversión.")
