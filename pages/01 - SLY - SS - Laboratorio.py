@@ -143,7 +143,7 @@ def simulate(x, ind, variant):
     n = len(idx)
 
     def close_trade(i, px, why):
-        trades.append(_trade(idx, o, e_i, i, sig_i, zon, px, why))
+        trades.append(_trade(idx, o, c, e_i, i, sig_i, zon, px, why, stop=stop))
 
     for i in range(n):
         if p_in:                                                  # entrada pendiente: se llena a la apertura
@@ -172,12 +172,13 @@ def simulate(x, ind, variant):
         if not pos and not p_in and ent[i]:
             p_in, sig_i = True, i
     if pos:
-        trades.append(_trade(idx, o, e_i, n - 1, sig_i, zon, c[-1], "abierta", closed=False))
+        trades.append(_trade(idx, o, c, e_i, n - 1, sig_i, zon, c[-1], "abierta", closed=False))
     return trades
 
 
-def _trade(idx, o, i0, i1, sig_i, zon, px_out, why, closed=True):
-    return {"zona": 0 if sig_i < EMA_S else int(zon[sig_i]), "señal": idx[sig_i], "entrada": idx[i0],
+def _trade(idx, o, c, i0, i1, sig_i, zon, px_out, why, closed=True, stop=np.nan):
+    return {"gap_ent": float((o[i0] / c[sig_i] - 1) * 100), "gap_sal": float((px_out / c[i1 - 1] - 1) * 100) if i1 > 0 else np.nan,
+            "nivel_stop": None if stop != stop else float(stop), "zona": 0 if sig_i < EMA_S else int(zon[sig_i]), "señal": idx[sig_i], "entrada": idx[i0],
             "salida": idx[i1] if closed else None, "px_ent": float(o[i0]), "px_sal": float(px_out),
             "velas": int(i1 - i0), "cerrada": closed, "motivo": why}
 
@@ -392,7 +393,7 @@ def main():
     C = A[A.cerrada & (A.zona > 0)]
     pers = [p for p in PERIODS if unlock or not p.startswith("Reservado")]
 
-    tab1, tab2, tab3, tab4 = st.tabs(["⚖️ Comparar stops", "🗺 Por zona", "🔎 Operaciones", "ℹ️ Notas"])
+    tab1, tab2, tab3, tab5, tab4 = st.tabs(["⚖️ Comparar stops", "🗺 Por zona", "🔎 Operaciones", "🩸 Peores operaciones", "ℹ️ Notas"])
     with tab1:
         st.write(f"**{len(C):,}** operaciones cerradas en total · {C.ticker.nunique()} acciones · "
                  f"variantes probadas: **{len(VARIANTS)}** (cada una cuenta como una prueba)")
@@ -424,6 +425,22 @@ def main():
                 .rename(columns={"px_ent": "Px ent.", "px_sal": "Px sal.", "ret": "Ret %"}), hide_index=True, height=520)
         st.caption("Se muestran las 1000 más recientes.")
 
+    with tab5:
+        v5 = st.selectbox("Variante  ", list(VARIANTS.keys()), key="v5")
+        per5 = st.selectbox("Período  ", pers, key="p5")
+        k5 = st.number_input("Cuántas mostrar", 10, 200, 30, 10)
+        W = in_period(C[C.variante == v5], per5).nsmallest(int(k5), "ret").copy()
+        for col in ("señal", "entrada", "salida"):
+            W[col] = W[col].map(fmt_date)
+        W["zona"] = W["zona"].map(lambda z: ZN[z])
+        show_df(W[["ticker", "sector", "zona", "señal", "entrada", "salida", "px_ent", "px_sal", "ret", "gap_ent", "gap_sal",
+                   "nivel_stop", "velas", "motivo"]].rename(columns={"px_ent": "Px ent.", "px_sal": "Px sal.", "ret": "Ret %",
+                   "gap_ent": "Gap entrada %", "gap_sal": "Gap/caída última vela %", "nivel_stop": "Nivel stop"}),
+                hide_index=True, height=560)
+        st.caption("Cómo leerla: «Gap/caída última vela» ≈ −90% en una sola vela suele ser un dato malo (split sin ajustar, ticker "
+                   "con cambio de símbolo) o un colapso real (quiebra, fraude). Si se repite el mismo ticker en varias variantes, "
+                   "revisalo en TradingView. Si el Px sal. está muy por debajo del Nivel stop, fue hueco: ningún stop lo evita.")
+
     with tab4:
         st.markdown("""
 - **Base:** entrada SS (HA verde + MACD y RSI subiendo), salida por cruce bajista del MACD (DEMA 12/26/9). Long only. Órdenes al cierre, ejecución en la apertura siguiente.
@@ -435,6 +452,10 @@ def main():
 - **Límites:** sesgo de supervivencia (tickers de hoy), operaciones correlacionadas entre acciones, sin límite de capital ni tamaño de posición, comisión opcional. En semanal el mínimo de la vela puede tocar el stop un día cualquiera de la semana.
 - Fuente yfinance. Informativo, no es recomendación de inversión.
 """)
+
+
+if __name__ == "__main__":
+    main()
 
 
 if __name__ == "__main__":
