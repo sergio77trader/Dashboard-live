@@ -4,7 +4,8 @@ SLY - ¿Dónde opera mejor la estrategia SS?  Acierto por ZONA de EMA, en todo e
 
 Para cada acción simula tu estrategia "SLY - ESTRATEGIA - SS" (long only):
   Entrada : Heikin Ashi vira a verde + histograma MACD (DEMA 12/26/9) subiendo + RSI14 suavizado (DEMA 5) subiendo
-  Salida  : vela HA roja + histograma bajando + RSI bajando
+  Salida  : CRUCE BAJISTA DEL MACD (línea MACD DEMA 12/26 cruza hacia abajo su señal 9)  [nueva]
+            (opcional para comparar: la salida original = vela HA roja + histograma bajando + RSI bajando)
   La orden se ejecuta en la apertura de la vela siguiente a la señal (como TradingView).
 y clasifica cada operación según dónde cerró el precio en la vela de la SEÑAL:
   Z1 = debajo de la EMA 260 · Z2 = entre la EMA 260 y la EMA 52 (alcista igualmente) · Z3 = sobre la EMA 52 y la 260
@@ -53,6 +54,7 @@ CHUNK = 100             # tickers por pedido a yfinance dentro de un lote
 TFS = ["Semanal", "Diario"]
 ZN = {1: "Z1 · bajo EMA260", 2: "Z2 · entre EMA260 y EMA52", 3: "Z3 · sobre EMA52"}
 MIN_BARS = {"Diario": 600, "Semanal": 120}
+MODES = {"MACD": "Cruce bajista del MACD (nueva)", "ORIG": "Original SS (HA roja + MACD y RSI bajando)"}
 MIN_N = 30              # operaciones mínimas por zona para sacar conclusiones
 
 
@@ -109,14 +111,16 @@ def indicators(x):
     # Pine: is_authorized = bull or (enable_bearish_longs(=true) and bear) -> siempre autorizado
     entry = (flip & hist_up & rs_up).fillna(False)
     exit_ = ((~g) & (hist < hist.shift(1)) & (rs < rs.shift(1))).fillna(False)
+    xmacd = ((hist.shift(1) >= 0) & (hist < 0)).fillna(False)      # ta.crossunder(macd, señal)
     zone = np.where(c < e260, 1, np.where(c < e52, 2, 3))
-    return pd.DataFrame({"entry": entry, "exit": exit_, "zone": zone}, index=x.index)
+    return pd.DataFrame({"entry": entry, "exit": exit_, "xmacd": xmacd, "zone": zone}, index=x.index)
 
 
-def simulate(x, ind):
-    """Orden al cierre de la vela, ejecución en la apertura de la siguiente. Zona = la de la vela de la señal."""
+def simulate(x, ind, exit_col="xmacd"):
+    """Orden al cierre de la vela, ejecución en la apertura de la siguiente. Zona = la de la vela de la señal.
+    exit_col: 'xmacd' = cruce bajista del MACD · 'exit' = salida original (HA roja + histograma y RSI bajando)."""
     idx, o, c = x.index, x["Open"].to_numpy(float), x["Close"].to_numpy(float)
-    ent, ext, zon = ind["entry"].to_numpy(), ind["exit"].to_numpy(), ind["zone"].to_numpy()
+    ent, ext, zon = ind["entry"].to_numpy(), ind[exit_col].to_numpy(), ind["zone"].to_numpy()
     trades, pos, p_in, p_out, e_i, sig_i = [], False, False, False, None, None
     for i in range(len(idx)):
         if p_in:
@@ -145,10 +149,12 @@ def analyze(d, today=None):
     today = pd.Timestamp(today or dt.date.today())
     out = {}
     if len(d) >= MIN_BARS["Diario"]:
-        out["Diario"] = simulate(d, indicators(d))
+        ind = indicators(d)
+        out["Diario"] = {"MACD": simulate(d, ind, "xmacd"), "ORIG": simulate(d, ind, "exit")}
     w = drop_open_week(to_weekly(d), d.index[-1], today)
     if len(w) >= MIN_BARS["Semanal"]:
-        out["Semanal"] = simulate(w, indicators(w))
+        ind = indicators(w)
+        out["Semanal"] = {"MACD": simulate(w, ind, "xmacd"), "ORIG": simulate(w, ind, "exit")}
     return out or None
 
 
@@ -211,6 +217,23 @@ def verdict(tab):
     return "\n\n".join(msgs)
 
 
+def compare_modes(C0):
+    rows = []
+    for key, name in [(1, ZN[1]), (2, ZN[2]), (3, ZN[3]), (0, "TOTAL")]:
+        r = {"Zona": name}
+        for m, lab in (("MACD", "MACD"), ("ORIG", "Orig.")):
+            X = C0[(C0.modo == m) & ((C0.zona == key) if key else (C0.zona > 0))]
+            nn = len(X)
+            gw, gl = X.ret[X.ret > 0].sum(), -X.ret[X.ret < 0].sum()
+            r[f"Ops {lab}"] = nn
+            r[f"Acierto % {lab}"] = (X.ret > 0).mean() * 100 if nn else np.nan
+            r[f"Ret. medio % {lab}"] = X.ret.mean() if nn else np.nan
+            r[f"Prof. factor {lab}"] = (gw / gl if gl > 0 else np.inf) if nn else np.nan
+            r[f"Peor op. % {lab}"] = X.ret.min() if nn else np.nan
+        rows.append(r)
+    return pd.DataFrame(rows)
+
+
 # ============================== DATOS ==============================
 def demo_ohlc(seed, n=2600):
     rng = np.random.default_rng(seed)
@@ -268,11 +291,11 @@ def run_batch(tickers, period, demo, progress=None):
         if r is None:
             fails.append(t)
             continue
-        for tf, trs in r.items():
+        for tf, modes in r.items():
             done[tf].add(t)
-            for tr in trs:
-                tr = dict(tr, ticker=t, sector=SECTOR_OF.get(t, "OTROS"))
-                trades[tf].append(tr)
+            for mode, trs in modes.items():
+                for tr in trs:
+                    trades[tf].append(dict(tr, ticker=t, sector=SECTOR_OF.get(t, "OTROS"), modo=mode))
     return trades, done, fails
 
 
@@ -306,6 +329,8 @@ def main():
         demo = st.checkbox("Modo demo (datos sintéticos)", value=(yf is None))
         st.header("Vista")
         tf = st.radio("Temporalidad", TFS, horizontal=True)
+        mode = st.radio("Salida de la operación", list(MODES.keys()), format_func=lambda k: MODES[k],
+                        help="Nueva: se sale cuando la línea MACD cruza hacia abajo su señal. Original: HA roja + histograma y RSI bajando.")
         comm = st.checkbox("Descontar comisión 0,1% por lado", value=False,
                            help="Tu Pine original no tiene comisión. Activalo para ver cómo cambia el resultado.")
         sectors = ["Todos"] + sorted(set(SECTOR_OF.values()) | {"OTROS"})
@@ -349,10 +374,12 @@ def main():
         st.info("Tocá «Escanear próximo lote» para empezar.")
         return
 
-    A = pd.DataFrame(ss.trades[tf])
+    A0 = pd.DataFrame(ss.trades[tf])
     if sector != "Todos":
-        A = A[A.sector == sector]
-    A = A.assign(ret=returns(A, 0.1 if comm else 0.0))
+        A0 = A0[A0.sector == sector]
+    A0 = A0.assign(ret=returns(A0, 0.1 if comm else 0.0))
+    C0 = A0[A0.cerrada & (A0.zona > 0)]                 # ambas salidas (para comparar)
+    A = A0[A0.modo == mode]
     C = A[A.cerrada & (A.zona > 0)]
     nopen = int((~A.cerrada & (A.zona > 0)).sum())
     nwarm = int((A.zona == 0).sum())
@@ -364,7 +391,7 @@ def main():
         if tab.empty:
             st.info("Sin operaciones cerradas para esta selección.")
         else:
-            st.write(f"**{len(C):,}** operaciones cerradas · {C.ticker.nunique()} acciones · {nopen} abiertas no contadas · "
+            st.write(f"Salida: **{MODES[mode]}** · **{len(C):,}** operaciones cerradas · {C.ticker.nunique()} acciones · {nopen} abiertas no contadas · "
                      f"{nwarm} excluidas por calentamiento de la EMA260")
             show = tab.drop(columns=["_k", "_lo", "_hi"])
             show_df(show, hide_index=True, column_config={
@@ -380,6 +407,11 @@ def main():
             st.markdown(verdict(tab))
             st.caption("1ª/2ª mitad: la muestra se parte por fecha de señal; si el acierto de una zona cambia mucho entre mitades, "
                        "el resultado no es estable en el tiempo. «Acierto» no es rentabilidad: mirá también retorno medio, mediana y profit factor.")
+            st.markdown("**Comparación de salidas (misma entrada, misma muestra de acciones):**")
+            cmp_ = compare_modes(C0)
+            show_df(cmp_, hide_index=True, column_config={c_: st.column_config.NumberColumn(format="%.2f") for c_ in cmp_.columns if c_ not in ("Zona",)})
+            st.caption("Cambiar la salida cambia también qué operaciones se abren después (si sales antes, podés volver a entrar antes), "
+                       "por eso las cantidades no coinciden entre salidas.")
             st.download_button("⬇ CSV", show.to_csv(index=False).encode("utf-8-sig"), f"sly_acierto_zonas_{tf.lower()}.csv", "text/csv")
 
     with tab2:
@@ -415,7 +447,8 @@ def main():
         st.markdown(f"""
 - **Qué mide:** para cada señal de entrada de tu estrategia SS, la zona se decide con el **cierre de la vela de la señal** respecto de las EMAs 52 y 260.
   Z1: debajo de la EMA260 · Z2: entre la EMA260 y la EMA52 (alcista igualmente) · Z3: sobre la EMA52 y la 260.
-- **Acierto** = operaciones cerradas con ganancia / operaciones cerradas. La operación se cierra con la salida de la estrategia (HA roja + histograma y RSI bajando). No hay stop.
+- **Salida:** por defecto la operación se cierra cuando la línea MACD (DEMA 12/26) **cruza hacia abajo** su línea de señal (9), evaluado al cierre de la vela y ejecutado en la apertura de la siguiente. Podés cambiar a la salida original (HA roja + histograma y RSI bajando) y comparar. No hay stop: si el MACD no cruza, la operación sigue abierta.
+- **Acierto** = operaciones cerradas con ganancia / operaciones cerradas.
 - **Semanal** se arma desde datos diarios (viernes) y usa solo semanas cerradas. Las señales de las primeras 260 velas se excluyen (EMA260 sin converger).
 - **Intervalo de confianza 95% (Wilson):** rango plausible del acierto real dado el número de operaciones. Si dos zonas tienen intervalos que no se solapan, la diferencia probablemente no es azar.
 - **Mínimo {MIN_N} operaciones por zona** para sacar conclusiones.
