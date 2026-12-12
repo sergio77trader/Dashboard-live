@@ -1,19 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-SLY · LABORATORIO DE STOPS (acciones, semanal, por lotes)
+SLY · LABORATORIO DE HIPOTESIS (ciclo 2 · acciones)
 
-Base: tu estrategia SS (long only)
-  Entrada : Heikin Ashi vira a verde + histograma MACD (DEMA 12/26/9) subiendo + RSI14 suavizado (DEMA 5) subiendo
-  Salida  : cruce bajista del MACD (o el stop, lo que ocurra primero)
-  Orden al cierre de la vela, ejecución en la apertura de la siguiente. Los stops se ejecutan DENTRO de la vela
-  (si el mínimo toca el nivel) y, si la vela abre por debajo, a la apertura (hueco).
-
-Variantes de stop comparadas (cantidad fija y chica a propósito: cada variante probada cuenta como una prueba más):
-  S0 sin stop · S1 ATR×3 fijo · S2 ATR×3 trailing · S3 mínimo de 10 velas (trailing) · S4 15% fijo
-
-Períodos (por fecha de la señal) para evitar engañarse a uno mismo:
-  DISEÑO ≤ 2017 · VALIDACIÓN 2018–2023 · RESERVADO ≥ 2024 (oculto hasta que lo pidas: usalo UNA sola vez, al final)
-
+Compara, con el mismo universo, ventanas y costos, estas ideas contra SPY y contra tu estrategia SS (benchmark del ciclo 1):
+  H1  · SPY con filtro de tendencia (invertido solo si el cierre mensual supera su media de 10 meses)
+  H2  · Momentum 12-1 en acciones (decil superior, igual peso, rebalanceo mensual)
+  H2+F· H2 solo cuando H1 está «adentro»
+  H3  · Señal SS solo en acciones del quintil superior de momentum 12-1 (cartera por riesgo 3×ATR)
+Períodos: DISEÑO ≤ 2017 · VALIDACIÓN 2018–2023 · RESERVADO ≥ 2024 (oculto: usalo UNA sola vez).
 Datos: yfinance (diario → semanal W-FRI, solo semanas cerradas). Informativo, no es recomendación de inversión.
 """
 import datetime as dt
@@ -27,7 +21,7 @@ try:
 except Exception:
     yf = None
 
-st.set_page_config(page_title="SLY · Laboratorio de stops", layout="wide")
+st.set_page_config(page_title="SLY · Laboratorio de hipótesis", layout="wide")
 
 # ============================== UNIVERSO ==============================
 SECTOR_MAP = {
@@ -385,11 +379,169 @@ def run_batch(tickers, period, demo, progress=None):
     return trades, done, fails, bench
 
 
+
+# ============================== LABORATORIO DE HIPOTESIS ==============================
+VARIANTS = {"S0 · sin stop": ("none", 0)}      # solo se necesita la estrategia base (sin stop)
+S0_NAME = "S0 · sin stop"
+SMA_M = 10            # H1: media de 10 meses del SPY
+TOP_DEC = 0.10        # H2: decil superior de momentum
+MOM_PCT = 0.80        # H3: la señal SS solo vale si la acción está en el quintil superior de momentum
+MIN_ELIG = 100        # mínimo de acciones elegibles para operar un mes / una semana
+PCFG = {"Diseño (≤2017)": (None, "2017-12-31"), "Validación (2018–2023)": ("2018-01-01", "2023-12-31"),
+        "Reservado (≥2024)": ("2024-01-01", None)}
+N_TESTS_PREV = 9      # configuraciones probadas en el ciclo 1 (ver bitácora)
+
+
+def week_close(d, today=None):
+    d = d[["Open", "High", "Low", "Close"]].dropna().astype(float)
+    w = drop_open_week(to_weekly(d), d.index[-1], pd.Timestamp(today or dt.date.today()))
+    return w["Close"]
+
+
+def scan(tickers, period, demo, progress=None):
+    data, fails = download(tickers, period, demo, progress)
+    trades, closes, done = [], {}, set()
+    for t, d in data.items():
+        try:
+            r = analyze(d)
+            cl = week_close(d)
+        except Exception:
+            r = None
+        if r is None or len(cl) < MIN_WEEKS:
+            fails.append(t)
+            continue
+        done.add(t)
+        closes[t] = cl
+        for tr in r[S0_NAME]:
+            trades.append(dict(tr, ticker=t, sector=SECTOR_OF.get(t, "OTROS")))
+    return trades, closes, done, fails
+
+
+# ---------- panel y momentum ----------
+def build_panel(closes):
+    P = pd.DataFrame(closes).sort_index()
+    return P.ffill(limit=3)
+
+
+def month_panel(P):
+    last = P.index.to_series().groupby(P.index.to_period("M")).max()
+    Pm = P.loc[last.values]
+    Pm.index = last.index                      # PeriodIndex mensual
+    return Pm
+
+
+def mom_weekly(P):
+    """Momentum 12-1 en semanas: retorno de hace 52 a hace 4 semanas (solo datos pasados)."""
+    return P.shift(4) / P.shift(52) - 1
+
+
+def mom_rank_weekly(P):
+    m = mom_weekly(P)
+    n = m.notna().sum(axis=1)
+    r = m.rank(axis=1, pct=True)
+    return r.where(n >= MIN_ELIG)
+
+
+# ---------- H1, H2 (retornos mensuales, PeriodIndex) ----------
+def spy_returns(Pm, spy="SPY"):
+    return (Pm[spy].shift(-1) / Pm[spy] - 1).shift(1).dropna()      # retorno del mes t = de t-1 a t
+
+
+def h1_returns(Pm, comm, spy="SPY", n=SMA_M):
+    c = comm / 100.0
+    px = Pm[spy]
+    sma = px.rolling(n).mean()
+    on = (px > sma) & sma.notna()                                          # decisión al cierre del mes t
+    nxt = px.shift(-1) / px - 1
+    out, prev = {}, False
+    for i in range(len(px) - 1):
+        if np.isnan(sma.iloc[i]):
+            continue
+        cost = c if bool(on.iloc[i]) != prev else 0.0
+        out[px.index[i + 1]] = (nxt.iloc[i] if on.iloc[i] else 0.0) - cost
+        prev = bool(on.iloc[i])
+    return pd.Series(out), on
+
+
+def h2_returns(Pm, comm, top=TOP_DEC, min_elig=MIN_ELIG, filt=None):
+    """Momentum 12-1 mensual: se compra el decil superior (igual peso) al cierre del mes t y se mantiene un mes.
+    Rotación y costos: se vende lo que sale y se compra lo que entra. filt: Series bool (True = invertir)."""
+    c = comm / 100.0
+    score = Pm.shift(1) / Pm.shift(12) - 1
+    nxt = Pm.shift(-1) / Pm - 1
+    rets, turn, nelig, prev = {}, {}, {}, set()
+    for i in range(12, len(Pm) - 1):
+        d = Pm.index[i]
+        s = score.iloc[i].dropna()
+        s = s[Pm.iloc[i].reindex(s.index).notna()]
+        if len(s) < min_elig:
+            continue
+        if filt is not None and not bool(filt.get(d, False)):
+            cost = c if prev else 0.0                       # salir de todo
+            rets[Pm.index[i + 1]] = -cost
+            turn[Pm.index[i + 1]] = 1.0 if prev else 0.0
+            nelig[Pm.index[i + 1]] = len(s)
+            prev = set()
+            continue
+        k = max(int(round(len(s) * top)), 5)
+        sel = set(s.nlargest(k).index)
+        if prev:
+            f = 1 - len(sel & prev) / k
+            cost, tr = 2 * f * c, f
+        else:
+            cost, tr = c, 1.0
+        r = nxt.iloc[i][list(sel)].fillna(0).mean()      # dato faltante = 0 (sin mirar el futuro para elegir)
+        rets[Pm.index[i + 1]] = r - cost
+        turn[Pm.index[i + 1]] = tr
+        nelig[Pm.index[i + 1]] = len(s)
+        prev = sel
+    return pd.Series(rets), pd.Series(turn), pd.Series(nelig)
+
+
+def eq_to_monthly_returns(eq):
+    m = eq.groupby(eq.index.to_period("M")).last()
+    return m.pct_change().dropna()
+
+
+# ---------- estadística mensual ----------
+def stats_m(r, bench=None):
+    r = r.dropna()
+    if len(r) < 12:
+        return {}
+    eq = (1 + r).cumprod()
+    yrs = len(r) / 12.0
+    dd = (eq / eq.cummax().clip(lower=1.0) - 1).min() * 100
+    cagr = (eq.iloc[-1] ** (1 / yrs) - 1) * 100 if eq.iloc[-1] > 0 else -100.0
+    vol = r.std() * np.sqrt(12) * 100
+    out = {"Retorno anual %": cagr, "Drawdown máx. %": dd, "Volat. anual %": vol,
+           "Retorno/Volat.": (r.mean() * 12 * 100) / vol if vol > 0 else np.nan,
+           "Calmar": cagr / abs(dd) if dd < 0 else np.nan, "Meses": len(r)}
+    if bench is not None:
+        ex = (r - bench.reindex(r.index)).dropna()
+        if len(ex) > 12 and ex.std() > 0:
+            out["t exceso vs SPY"] = ex.mean() / (ex.std() / np.sqrt(len(ex)))
+    return out
+
+
+def cut(r, per, start):
+    a, b = PCFG[per]
+    lo = pd.Period(max(pd.Timestamp(a) if a else pd.Timestamp("1900-01-01"), start), "M")
+    s = r[r.index >= lo]
+    if b:
+        s = s[s.index <= pd.Period(b, "M")]
+    return s
+
+
+# ---------- H3 ----------
+def tag_momentum(T, rank_w):
+    st_ = rank_w.stack()
+    idx = pd.MultiIndex.from_arrays([pd.to_datetime(T["señal"]), T["ticker"]])
+    T = T.copy()
+    T["mom_pct"] = st_.reindex(idx).values
+    return T
+
+
 # ============================== UI ==============================
-def fmt_date(x):
-    return "" if x is None or pd.isna(x) else pd.Timestamp(x).strftime("%Y-%m-%d")
-
-
 def show_df(df, **kw):
     try:
         st.dataframe(df, width="stretch", **kw)
@@ -397,43 +549,39 @@ def show_df(df, **kw):
         st.dataframe(df, use_container_width=True, **kw)
 
 
-NUMCFG = {c: st.column_config.NumberColumn(format="%.2f") for c in
-          ["% Acierto", "Ret. medio %", "Ret. medio sin 1% extremos", "Mediana %", "Prof. factor", "Percentil 5 %",
-           "Peor op. %", "% salidas por stop", "Velas medias"]}
+NUMF = ["Retorno anual %", "Drawdown máx. %", "Volat. anual %", "Retorno/Volat.", "Calmar", "t exceso vs SPY", "Rotación mensual"]
 
 
 def main():
-    st.title("SLY · Laboratorio de stops (acciones · semanal)")
-    st.caption("Estrategia SS con salida por cruce de MACD + variantes de stop · períodos diseño / validación / reservado")
-
+    st.title("SLY · Laboratorio de hipótesis (acciones · mensual/semanal)")
+    st.caption("Ciclo 2 · H1 filtro de tendencia · H2 momentum 12-1 · H3 señal SS solo en líderes de momentum · todo contra SPY y contra SS")
     ss = st.session_state
     ss.setdefault("trades", [])
+    ss.setdefault("closes", {})
     ss.setdefault("tick", set())
     ss.setdefault("fails", [])
     ss.setdefault("next", 0)
-    ss.setdefault("bench", {})
 
     with st.sidebar:
-        st.header("Lote")
         size = st.number_input("Tamaño de lote (acciones)", 50, 500, 500, 50)
         period = st.selectbox("Historial a bajar", ["max", "15y", "10y"], index=0)
         demo = st.checkbox("Modo demo (datos sintéticos)", value=(yf is None))
-        st.header("Vista")
-        comm = st.checkbox("Descontar comisión 0,1% por lado", value=False)
-        sectors = ["Todos"] + sorted(set(SECTOR_OF.values()) | {"OTROS"})
-        sector = st.selectbox("Sector", sectors)
-        no_lev = st.checkbox("Excluir ETFs apalancados/inversos", value=True,
-                             help="LABU, SOXL, SOXS, FAZ, TNA, TQQQ, SQQQ, TMF, YINN, VIXY, SH, PSQ, TBT, etc.: pierden valor por decaimiento y no son comparables con acciones.")
+        comm = st.checkbox("Descontar comisión 0,1% por lado", value=True,
+                           help="Importante en estrategias que rotan cada mes.")
         unlock = st.checkbox("🔓 Mostrar período RESERVADO", value=False,
-                             help="Usalo UNA sola vez, cuando ya hayas elegido qué stop te interesa con diseño y validación. "
-                                  "Si lo mirás varias veces y ajustás, deja de ser una prueba limpia.")
+                             help="Solo UNA vez, con la hipótesis ya elegida en Diseño y Validación.")
+        st.header("Cartera SS (H3 y referencia)")
+        cap = st.number_input("Capital inicial (USD)", 1000, 10000000, 100000, 1000)
+        rk = st.number_input("Riesgo por operación (% del capital)", 0.1, 5.0, 0.5, 0.1)
+        mp = st.number_input("Máximo de posiciones simultáneas", 5, 100, 40, 1)
+        mw = st.number_input("Tope por posición (% del capital)", 2.0, 50.0, 10.0, 1.0)
 
     n = len(TICKERS)
 
     def add(r):
-        trades, done, f, bench = r
-        ss.bench.update(bench)
+        trades, closes, done, f = r
         ss.trades += trades
+        ss.closes.update(closes)
         ss.tick |= done
         ss.fails += f
 
@@ -442,173 +590,113 @@ def main():
         lot = TICKERS[ss.next: ss.next + int(size)]
         if lot:
             bar = st.progress(0.0, text=f"Lote {ss.next + 1}–{ss.next + len(lot)} de {n}…")
-            add(run_batch(lot, period, demo, lambda p: bar.progress(p)))
+            add(scan(lot, period, demo, lambda p: bar.progress(p)))
             ss.next += len(lot)
             bar.empty()
     if c2.button("⏩ Escanear todo lo que falta"):
         bar = st.progress(0.0, text="Escaneando…")
         while ss.next < n:
             lot = TICKERS[ss.next: ss.next + int(size)]
-            add(run_batch(lot, period, demo))
+            add(scan(lot, period, demo))
             ss.next += len(lot)
             bar.progress(min(ss.next / n, 1.0))
         bar.empty()
     if c3.button("🔁 Reintentar fallidos") and ss.fails:
         lot, ss.fails = list(dict.fromkeys(ss.fails)), []
-        add(run_batch(lot, period, demo))
+        add(scan(lot, period, demo))
     if c4.button("🗑 Reiniciar"):
-        ss.trades, ss.tick, ss.fails, ss.next, ss.bench = [], set(), [], 0, {}
+        ss.trades, ss.closes, ss.tick, ss.fails, ss.next = [], {}, set(), [], 0
         st.rerun()
 
     st.progress(min(ss.next / n, 1.0), text=f"{min(ss.next, n)}/{n} procesados · {len(ss.tick)} acciones con datos suficientes · "
                                            f"{len(set(ss.fails))} sin datos")
-    if not ss.trades:
-        st.info("Tocá «Escanear próximo lote» para empezar.")
+    if "SPY" not in ss.closes or len(ss.closes) < MIN_ELIG:
+        st.info("Escaneá todos los lotes (hace falta SPY y al menos 100 acciones con historia).")
         return
 
+    cl = {t: s for t, s in ss.closes.items() if t not in LEVERAGED or t == "SPY"}
+    P = build_panel(cl)
+    Pm = month_panel(P)
+    c_ = 0.1 if comm else 0.0
+
+    # --- series mensuales
+    R = {}
+    R["SPY comprar y mantener"] = spy_returns(Pm)
+    h1, on = h1_returns(Pm, c_)
+    R["H1 · SPY con filtro de tendencia"] = h1
+    on_d = on.copy()
+    h2, turn, nel = h2_returns(Pm.drop(columns=["SPY"]), c_)
+    R["H2 · Momentum 12-1 (decil superior)"] = h2
+    h2f, turnf, _ = h2_returns(Pm.drop(columns=["SPY"]), c_, filt=on_d)
+    R["H2+F · Momentum con filtro de tendencia"] = h2f
+
     A = pd.DataFrame(ss.trades)
-    if no_lev:
-        A = A[~A.ticker.isin(LEVERAGED)]
-    if sector != "Todos":
-        A = A[A.sector == sector]
-    A = A.assign(ret=returns(A, 0.1 if comm else 0.0))
-    C = A[A.cerrada & (A.zona > 0)]
-    pers = [p for p in PERIODS if unlock or not p.startswith("Reservado")]
+    A = A[A.cerrada & (A.zona > 0) & ~A.ticker.isin(LEVERAGED) & A.path.notna()]
+    rank_w = mom_rank_weekly(P.drop(columns=["SPY"]))
+    A = tag_momentum(A, rank_w)
+    yr = A.groupby(pd.to_datetime(A["entrada"]).dt.year)["ticker"].nunique()
+    ok = yr[yr >= MIN_ELIG]
+    y0 = int(ok.index[0]) if len(ok) else int(yr.index[0])
+    A = A[pd.to_datetime(A["entrada"]) >= pd.Timestamp(f"{y0}-01-01")]
+    A = A.assign(ret=returns(A, c_))
+    info = {}
+    for name, X in (("SS · todas las señales (benchmark)", A), ("H3 · SS solo en líderes de momentum", A[A.mom_pct >= MOM_PCT])):
+        if len(X) >= 50:
+            eq, inf = portfolio_sim(X, cap, rk, int(mp), mw, c_, "riesgo")
+            R[name] = eq_to_monthly_returns(eq)
+            info[name] = inf
 
-    tab1, tab2, tab3, tab5, tab6, tab4 = st.tabs(["⚖️ Comparar stops", "🗺 Por zona", "🔎 Operaciones", "🩸 Peores operaciones", "💼 Cartera", "ℹ️ Notas"])
-    with tab1:
-        st.write(f"**{len(C):,}** operaciones cerradas en total · {C.ticker.nunique()} acciones · "
-                 f"variantes probadas: **{len(VARIANTS)}** (cada una cuenta como una prueba)")
-        if not unlock:
-            st.info("🔒 El período RESERVADO está oculto. Elegí primero tu candidato con Diseño y Validación.")
-        S0 = C[C.variante == list(VARIANTS)[0]]
-        if len(S0):
-            nz = S0[~S0.hist_pos]
-            st.caption(f"Diagnóstico S0: {len(nz)/len(S0)*100:.1f}% de las operaciones nunca tuvieron histograma MACD ≥ 0 mientras estuvieron abiertas "
-                       f"(sin ese paso previo no puede darse el cruce bajista; retorno medio de ese grupo: {nz.ret.mean():.2f}% vs "
-                       f"{S0[S0.hist_pos].ret.mean():.2f}% del resto).")
-        vt = variant_table(C, pers)
-        show_df(vt, hide_index=True, height=520, column_config=NUMCFG)
-        st.download_button("⬇ CSV", vt.to_csv(index=False).encode("utf-8-sig"), "sly_lab_stops.csv", "text/csv")
-        st.caption("Un stop casi siempre baja el % de acierto (corta operaciones que habrían revertido). Lo que se busca es que baje "
-                   "la cola de pérdidas (Percentil 5, Peor op.) sin destruir el retorno medio recortado ni el profit factor, "
-                   "y que eso pase en Diseño Y en Validación.")
-
-    with tab2:
-        v = st.selectbox("Variante", list(VARIANTS.keys()))
-        per = st.selectbox("Período", pers)
-        X = in_period(C[C.variante == v], per)
-        zt = zone_table(X)
-        show_df(zt, hide_index=True, column_config=NUMCFG)
-        st.caption(f"Mínimo {MIN_N} operaciones por celda para sacar conclusiones.")
-
-    with tab3:
-        v3 = st.selectbox("Variante ", list(VARIANTS.keys()), key="v3")
-        per3 = st.selectbox("Período ", pers, key="p3")
-        V = in_period(C[C.variante == v3], per3).sort_values("señal", ascending=False).head(1000).copy()
-        for col in ("señal", "entrada", "salida"):
-            V[col] = V[col].map(fmt_date)
-        V["zona"] = V["zona"].map(lambda z: ZN[z])
-        show_df(V[["ticker", "sector", "zona", "señal", "entrada", "salida", "px_ent", "px_sal", "ret", "velas", "motivo"]]
-                .rename(columns={"px_ent": "Px ent.", "px_sal": "Px sal.", "ret": "Ret %"}), hide_index=True, height=520)
-        st.caption("Se muestran las 1000 más recientes.")
-
-    with tab5:
-        v5 = st.selectbox("Variante  ", list(VARIANTS.keys()), key="v5")
-        per5 = st.selectbox("Período  ", pers, key="p5")
-        k5 = st.number_input("Cuántas mostrar", 10, 200, 30, 10)
-        W = in_period(C[C.variante == v5], per5).nsmallest(int(k5), "ret").copy()
-        for col in ("señal", "entrada", "salida"):
-            W[col] = W[col].map(fmt_date)
-        W["zona"] = W["zona"].map(lambda z: ZN[z])
-        show_df(W[["ticker", "sector", "zona", "señal", "entrada", "salida", "px_ent", "px_sal", "ret", "gap_ent", "gap_sal",
-                   "nivel_stop", "hist_pos", "velas", "motivo"]].rename(columns={"hist_pos": "Hist MACD ≥0 alguna vez", "px_ent": "Px ent.", "px_sal": "Px sal.", "ret": "Ret %",
-                   "gap_ent": "Gap entrada %", "gap_sal": "Gap/caída última vela %", "nivel_stop": "Nivel stop"}),
-                hide_index=True, height=560)
-        st.caption("Cómo leerla: «Gap/caída última vela» ≈ −90% en una sola vela suele ser un dato malo (split sin ajustar, ticker "
-                   "con cambio de símbolo) o un colapso real (quiebra, fraude). Si se repite el mismo ticker en varias variantes, "
-                   "revisalo en TradingView. Si el Px sal. está muy por debajo del Nivel stop, fue hueco: ningún stop lo evita.")
-
-    with tab6:
-        st.markdown("Cartera simulada con la estrategia **sin stop (S0)**: cuánto se arriesga en cada operación y cuánto drawdown tendría el conjunto, "
-                    "no el promedio por operación.")
-        with st.expander("Parámetros (valores por defecto recomendados)"):
-            cap = st.number_input("Capital inicial (USD)", 1000, 10000000, 100000, 1000)
-            rk = st.number_input("Riesgo por operación (% del capital)", 0.1, 5.0, 0.5, 0.1)
-            mp = st.number_input("Máximo de posiciones simultáneas", 5, 100, 40, 1)
-            mw = st.number_input("Tope por posición (% del capital)", 2.0, 50.0, 10.0, 1.0)
-        S0c = C[(C.variante == list(VARIANTS)[0]) & C.path.notna()]
-        # Inicio de la simulación: primer año con al menos MIN_TICK acciones distintas operando (antes hay pocas
-        # sobrevivientes y la curva no representa una cartera diversificada)
-        MIN_TICK = 100
-        yr = S0c.groupby(S0c["entrada"].dt.year)["ticker"].nunique()
-        ok_years = yr[yr >= MIN_TICK]
-        y0 = int(ok_years.index[0]) if len(ok_years) else int(yr.index[0]) if len(yr) else 1900
-        S0c = S0c[S0c["entrada"] >= pd.Timestamp(f"{y0}-01-01")]
-        rows, curves = [], {}
-        spy = ss.bench.get("SPY")
-        for per in pers:
-            P = in_period(S0c, per)
-            if len(P) < 50:
+    starts = [s.index[0].to_timestamp() for s in R.values() if len(s)]
+    start = max(starts)
+    pers = [p for p in PCFG if unlock or not p.startswith("Reservado")]
+    spy_r = R["SPY comprar y mantener"]
+    rows, curves = [], {}
+    for per in pers:
+        for name, r in R.items():
+            rc = cut(r, per, start)
+            if len(rc) < 24:
                 continue
-            sims = {}
-            for name, mode in (("Riesgo fijo (3×ATR)", "riesgo"), ("Peso igual", "igual")):
-                eq, info = portfolio_sim(P, cap, rk, int(mp), mw, 0.1 if comm else 0.0, mode)
-                sims[name] = (eq, info)
-            lo = max(e.index[0] for e, _ in sims.values())
-            end_p = PERIODS[per][1]
-            hi = min(pd.Timestamp(end_p), max(e.index[-1] for e, _ in sims.values())) if end_p else max(e.index[-1] for e, _ in sims.values())
-            sp = None
-            if spy is not None:
-                sp = spy.reindex(pd.date_range(lo, hi, freq="7D"), method="ffill").dropna()
-                if len(sp) > 10:
-                    lo = max(lo, sp.index[0])
-                else:
-                    sp = None
-            for name, (eq, info) in sims.items():
-                e2 = eq[(eq.index >= lo) & (eq.index <= hi)]
-                e2 = e2 / e2.iloc[0] * cap
-                rows.append({"Período": per, "Cartera": name, **equity_stats(e2), **info})
-                curves[(per, name)] = e2
-            if sp is not None:
-                sp = sp[(sp.index >= lo) & (sp.index <= hi)]
-                s2 = sp / sp.iloc[0] * cap
-                rows.append({"Período": per, "Cartera": "SPY comprar y mantener", **equity_stats(s2)})
-                curves[(per, "SPY")] = s2
-        if rows:
-            show_df(pd.DataFrame(rows), hide_index=True, column_config={c_: st.column_config.NumberColumn(format="%.2f") for c_ in
-                    ["Retorno total %", "Retorno anual %", "Drawdown máx. %", "Calmar", "Volat. anual %", "Retorno/Volat.", "Años", "posiciones medias"]})
-            for per in pers:
-                cs = {n: curves[(p_, n)] for (p_, n) in curves if p_ == per}
-                if cs:
-                    st.caption(f"Curva de capital (escala logarítmica) · {per}")
-                    df_c = pd.DataFrame(cs)
-                    try:
-                        import altair as alt
-                        lg = df_c.reset_index().melt("index", var_name="Cartera", value_name="Capital")
-                        st.altair_chart(alt.Chart(lg).mark_line().encode(
-                            x=alt.X("index:T", title=None), y=alt.Y("Capital:Q", scale=alt.Scale(type="log"), title="Capital (log)"),
-                            color="Cartera:N"), use_container_width=True)
-                    except Exception:
-                        st.line_chart(np.log10(df_c))
-            st.caption(f"Ventana común: la simulación arranca en {y0} (primer año con ≥{MIN_TICK} acciones operando) y SPY se compara en el mismo tramo. "
-                       "Cada período se corta en su fecha final (las posiciones abiertas se valúan a mercado), para no regalar semanas en efectivo. Orden de prioridad fijo: con más señales que lugares libres entran primero las de menor ATR/precio. "
-                       "Las pérdidas por huecos (−40 a −55% en una vela) no se evitan con ningún stop semanal: el tamaño por riesgo "
-                       "limita el daño a que sean posiciones chicas, pero el cálculo asume que se pierde la distancia 3×ATR, y un hueco puede pasarla. "
-                       "Sesgo de supervivencia: tickers de hoy. Informativo, no es recomendación de inversión.")
-        else:
-            st.info("Faltan operaciones S0 cerradas en estos períodos. Escaneá más lotes.")
+            row = {"Período": per, "Estrategia": name, **stats_m(rc, None if name.startswith("SPY") else spy_r)}
+            if name.startswith("H2 ·"):
+                row["Rotación mensual"] = float(turn.reindex(rc.index).mean())
+            if name.startswith("H2+F"):
+                row["Rotación mensual"] = float(turnf.reindex(rc.index).mean())
+            rows.append(row)
+            curves[(per, name)] = (1 + rc).cumprod()
+    st.write(f"Ventana común desde **{start.strftime('%Y-%m')}** (primer mes en que todas las estrategias son operables con ≥{MIN_ELIG} acciones) · "
+             f"{len(P.columns) - 1} acciones · hipótesis nuevas probadas: **4** (H1, H2, H2+F, H3) + {N_TESTS_PREV} del ciclo 1 = **{N_TESTS_PREV + 4}** pruebas")
+    if not unlock:
+        st.info("🔒 El período RESERVADO está oculto. Elegí primero con Diseño y Validación.")
+    if rows:
+        tb = pd.DataFrame(rows)
+        show_df(tb, hide_index=True, column_config={c: st.column_config.NumberColumn(format="%.2f") for c in NUMF})
+        st.download_button("⬇ CSV", tb.to_csv(index=False).encode("utf-8-sig"), "sly_hipotesis.csv", "text/csv")
+        for per in pers:
+            cs = {nm: curves[(p_, nm)] for (p_, nm) in curves if p_ == per}
+            if cs:
+                st.caption(f"Crecimiento de 1 USD (escala logarítmica) · {per}")
+                df_c = pd.DataFrame({k: v.rename(lambda p: p.to_timestamp()) for k, v in cs.items()})
+                try:
+                    import altair as alt
+                    lg = df_c.reset_index().melt(df_c.index.name or "index", var_name="Estrategia", value_name="Capital")
+                    lg = lg.rename(columns={lg.columns[0]: "Fecha"})
+                    st.altair_chart(alt.Chart(lg).mark_line().encode(
+                        x=alt.X("Fecha:T", title=None), y=alt.Y("Capital:Q", scale=alt.Scale(type="log"), title="Capital (log)"),
+                        color="Estrategia:N"), use_container_width=True)
+                except Exception:
+                    st.line_chart(np.log10(df_c))
+    st.markdown("""
+**Cómo leerlo.** El criterio de éxito se fijó antes de mirar: una hipótesis solo pasa si en **Diseño y Validación** (a) su retorno por unidad de riesgo
+supera a SPY y al benchmark SS y (b) el `t exceso vs SPY` es claramente mayor que 2 en ambos períodos (con tantas pruebas, mejor ≥ 3). Después, y una sola vez, el Reservado.
 
-    with tab4:
-        st.markdown("""
-- **Base:** entrada SS (HA verde + MACD y RSI subiendo), salida por cruce bajista del MACD (DEMA 12/26/9). Long only. Órdenes al cierre, ejecución en la apertura siguiente.
-- **Stops:** S1 = entrada − 3×ATR(14) en la señal, fijo. S2 = igual pero sube con el precio (cierre − 3×ATR). S3 = mínimo de las últimas 10 velas, sube pero nunca baja. S4 = −15% fijo.
-  Se activan **dentro de la vela** si el mínimo toca el nivel; si la vela abre por debajo, se sale a la apertura (hueco). Si coinciden stop y salida por señal, manda lo que ocurra primero.
-- **Períodos (por fecha de la señal):** Diseño ≤ 2017 · Validación 2018–2023 · Reservado ≥ 2024. El criterio para elegir un stop se define con Diseño y se confirma en Validación. El Reservado se mira **una sola vez**.
-- **Ret. medio sin 1% extremos:** media quitando el 1% mejor y el 1% peor, para ver cuánto del promedio depende de casos raros.
-- **Prueba múltiple:** con solo 4 stops + sin stop la penalización es chica, pero ajustar los parámetros (3×, 10 velas, 15%) a mano después de ver resultados la haría grande. Por eso están fijos.
-- **Límites:** sesgo de supervivencia (tickers de hoy), operaciones correlacionadas entre acciones, sin límite de capital ni tamaño de posición, comisión opcional. En semanal el mínimo de la vela puede tocar el stop un día cualquiera de la semana.
-- Fuente yfinance. Informativo, no es recomendación de inversión.
+- **H1** invierte en SPY solo cuando cierra el mes por encima de su media de 10 meses; si no, efectivo (sin rendimiento).
+- **H2** compra el decil con mayor retorno de los últimos 12 meses sin contar el último (momentum 12-1), igual peso, rebalanceo mensual. Costo: 0,1% por lado sobre lo que rota.
+- **H2+F** es H2 pero en efectivo cuando H1 dice «fuera».
+- **H3** usa tu señal SS, pero solo si la acción está en el 20% de mayor momentum 12-1 de la semana de la señal. Misma cartera por riesgo (3×ATR) que la referencia SS.
+- Estadísticas mensuales para todas (el drawdown intramensual no se ve). El `t exceso` ignora autocorrelación: es orientativo.
+
+**Límites.** Sesgo de supervivencia (tickers de hoy; infla sobre todo momentum en las décadas viejas) · sin slippage ni impuestos · el efectivo no rinde · universo de ~500 nombres grandes/medianos
+(el efecto momentum suele ser más fuerte en el universo amplio) · datos faltantes = retorno 0 · informativo, no es recomendación de inversión.
 """)
 
 
