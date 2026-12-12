@@ -68,6 +68,7 @@ VARIANTS = {
 PERIODS = {"Diseño (≤2017)": (None, "2017-12-31"), "Validación (2018–2023)": ("2018-01-01", "2023-12-31"),
            "Reservado (≥2024)": ("2024-01-01", None)}
 MIN_N = 30
+BENCH_TICKERS = ("SPY",)
 LEVERAGED = {"LABU", "SOXL", "SOXS", "FAZ", "FAS", "TNA", "TQQQ", "SQQQ", "UPRO", "SPXS", "SPXL", "YINN", "TMF", "SVXY",
              "TECL", "FNGU", "BITX", "SETH", "TSLL", "NVDL", "AMZU", "SSO", "UGL", "VIXY", "SH", "PSQ", "TBT", "TBF"}   # ETFs apalancados / inversos / volatilidad
 
@@ -147,7 +148,8 @@ def simulate(x, ind, variant):
     n = len(idx)
 
     def close_trade(i, px, why):
-        trades.append(_trade(idx, o, c, e_i, i, sig_i, zon, px, why, stop=stop, seen=seen))
+        trades.append(_trade(idx, o, c, e_i, i, sig_i, zon, px, why, stop=stop, seen=seen, atr=atr,
+                             path=(c[e_i:i].tolist() if kind == "none" else None)))
 
     for i in range(n):
         if p_in:                                                  # entrada pendiente: se llena a la apertura
@@ -178,12 +180,12 @@ def simulate(x, ind, variant):
         if not pos and not p_in and ent[i]:
             p_in, sig_i = True, i
     if pos:
-        trades.append(_trade(idx, o, c, e_i, n - 1, sig_i, zon, c[-1], "abierta", closed=False, seen=seen))
+        trades.append(_trade(idx, o, c, e_i, n - 1, sig_i, zon, c[-1], "abierta", closed=False, seen=seen, atr=atr))
     return trades
 
 
-def _trade(idx, o, c, i0, i1, sig_i, zon, px_out, why, closed=True, stop=np.nan, seen=False):
-    return {"hist_pos": bool(seen), "gap_ent": float((o[i0] / c[sig_i] - 1) * 100), "gap_sal": float((px_out / c[i1 - 1] - 1) * 100) if i1 > 0 else np.nan,
+def _trade(idx, o, c, i0, i1, sig_i, zon, px_out, why, closed=True, stop=np.nan, seen=False, atr=None, path=None):
+    return {"atr_sig": float(atr[sig_i]), "px_sig": float(c[sig_i]), "path": path, "hist_pos": bool(seen), "gap_ent": float((o[i0] / c[sig_i] - 1) * 100), "gap_sal": float((px_out / c[i1 - 1] - 1) * 100) if i1 > 0 else np.nan,
             "nivel_stop": None if stop != stop else float(stop), "zona": 0 if sig_i < EMA_S else int(zon[sig_i]), "señal": idx[sig_i], "entrada": idx[i0],
             "salida": idx[i1] if closed else None, "px_ent": float(o[i0]), "px_sal": float(px_out),
             "velas": int(i1 - i0), "cerrada": closed, "motivo": why}
@@ -252,6 +254,68 @@ def zone_table(X):
     return pd.DataFrame(rows)
 
 
+
+# ============================== CARTERA ==============================
+def portfolio_sim(T, capital, risk_pct, max_pos, max_w, comm, mode):
+    """Simula la cartera semana a semana con las operaciones S0 (sin stop).
+    mode 'riesgo': tamaño = riesgo% del capital / (3×ATR). mode 'igual': capital/max_pos por posición.
+    Si hay más señales que lugares libres, entran primero las de menor ATR/precio. Mark-to-market semanal."""
+    c = comm / 100.0
+    T = T.copy()
+    T["prio"] = T["atr_sig"] / T["px_sig"]
+    T = T.sort_values(["entrada", "prio"])
+    by_entry = {d: g for d, g in T.groupby("entrada")}
+    weeks = pd.date_range(T["entrada"].min(), T["salida"].max(), freq="7D")
+    pos, cash, eq_prev = {}, float(capital), float(capital)
+    eqs, npos, taken, skipped = [], [], 0, 0
+    for d in weeks:
+        for pid in [p for p, q in pos.items() if q["salida"] <= d]:
+            q = pos.pop(pid)
+            cash += q["sh"] * q["px_sal"] * (1 - c)
+        g = by_entry.get(d)
+        if g is not None:
+            for pid, tr in zip(g.index, g.itertuples()):
+                if len(pos) >= max_pos:
+                    skipped += 1
+                    continue
+                if mode == "riesgo":
+                    sh = (risk_pct / 100.0) * eq_prev / (3.0 * tr.atr_sig)
+                else:
+                    sh = eq_prev / max_pos / tr.px_ent
+                sh = min(sh, (max_w / 100.0) * eq_prev / tr.px_ent)
+                cost = sh * tr.px_ent * (1 + c)
+                if cost > cash:
+                    sh, cost = cash / (tr.px_ent * (1 + c)), cash
+                if sh * tr.px_ent < 0.001 * eq_prev:
+                    skipped += 1
+                    continue
+                cash -= cost
+                pos[pid] = {"sh": sh, "ent": tr.entrada, "salida": tr.salida, "px_sal": tr.px_sal, "path": tr.path}
+                taken += 1
+        v = cash
+        for q in pos.values():
+            k = min(max((d - q["ent"]).days // 7, 0), len(q["path"]) - 1)
+            v += q["sh"] * q["path"][k]
+        eqs.append(v)
+        npos.append(len(pos))
+        eq_prev = v
+    eq = pd.Series(eqs, index=weeks)
+    return eq, {"tomadas": taken, "salteadas": skipped, "posiciones medias": float(np.mean(npos))}
+
+
+def equity_stats(eq):
+    eq = eq.dropna()
+    if len(eq) < 10 or eq.iloc[0] <= 0:
+        return {}
+    yrs = (len(eq) - 1) / 52.0
+    r = eq.pct_change().dropna()
+    dd = eq / eq.cummax() - 1
+    cagr = ((eq.iloc[-1] / eq.iloc[0]) ** (1 / yrs) - 1) * 100 if eq.iloc[-1] > 0 else -100.0
+    return {"Retorno total %": (eq.iloc[-1] / eq.iloc[0] - 1) * 100, "Retorno anual %": cagr,
+            "Drawdown máx. %": dd.min() * 100, "Calmar": (cagr / abs(dd.min() * 100)) if dd.min() < 0 else np.nan,
+            "Volat. anual %": r.std() * np.sqrt(52) * 100, "Retorno/Volat.": (r.mean() * 52) / (r.std() * np.sqrt(52)) if r.std() > 0 else np.nan,
+            "Años": yrs}
+
 # ============================== DATOS ==============================
 def demo_ohlc(seed, n=2600):
     rng = np.random.default_rng(seed)
@@ -299,8 +363,14 @@ def download(tickers, period, demo=False, progress=None):
 
 def run_batch(tickers, period, demo, progress=None):
     data, fails = download(tickers, period, demo, progress)
-    trades, done = [], set()
+    trades, done, bench = [], set(), {}
     for t, d in data.items():
+        if t in BENCH_TICKERS:
+            try:
+                bench[t] = drop_open_week(to_weekly(d[["Open", "High", "Low", "Close"]].dropna().astype(float)), d.index[-1],
+                                          pd.Timestamp(dt.date.today()))["Close"]
+            except Exception:
+                pass
         try:
             r = analyze(d)
         except Exception:
@@ -312,7 +382,7 @@ def run_batch(tickers, period, demo, progress=None):
         for v, trs in r.items():
             for tr in trs:
                 trades.append(dict(tr, ticker=t, sector=SECTOR_OF.get(t, "OTROS"), variante=v))
-    return trades, done, fails
+    return trades, done, fails, bench
 
 
 # ============================== UI ==============================
@@ -341,6 +411,7 @@ def main():
     ss.setdefault("tick", set())
     ss.setdefault("fails", [])
     ss.setdefault("next", 0)
+    ss.setdefault("bench", {})
 
     with st.sidebar:
         st.header("Lote")
@@ -360,7 +431,8 @@ def main():
     n = len(TICKERS)
 
     def add(r):
-        trades, done, f = r
+        trades, done, f, bench = r
+        ss.bench.update(bench)
         ss.trades += trades
         ss.tick |= done
         ss.fails += f
@@ -385,7 +457,7 @@ def main():
         lot, ss.fails = list(dict.fromkeys(ss.fails)), []
         add(run_batch(lot, period, demo))
     if c4.button("🗑 Reiniciar"):
-        ss.trades, ss.tick, ss.fails, ss.next = [], set(), [], 0
+        ss.trades, ss.tick, ss.fails, ss.next, ss.bench = [], set(), [], 0, {}
         st.rerun()
 
     st.progress(min(ss.next / n, 1.0), text=f"{min(ss.next, n)}/{n} procesados · {len(ss.tick)} acciones con datos suficientes · "
@@ -403,7 +475,7 @@ def main():
     C = A[A.cerrada & (A.zona > 0)]
     pers = [p for p in PERIODS if unlock or not p.startswith("Reservado")]
 
-    tab1, tab2, tab3, tab5, tab4 = st.tabs(["⚖️ Comparar stops", "🗺 Por zona", "🔎 Operaciones", "🩸 Peores operaciones", "ℹ️ Notas"])
+    tab1, tab2, tab3, tab5, tab6, tab4 = st.tabs(["⚖️ Comparar stops", "🗺 Por zona", "🔎 Operaciones", "🩸 Peores operaciones", "💼 Cartera", "ℹ️ Notas"])
     with tab1:
         st.write(f"**{len(C):,}** operaciones cerradas en total · {C.ticker.nunique()} acciones · "
                  f"variantes probadas: **{len(VARIANTS)}** (cada una cuenta como una prueba)")
@@ -456,6 +528,45 @@ def main():
         st.caption("Cómo leerla: «Gap/caída última vela» ≈ −90% en una sola vela suele ser un dato malo (split sin ajustar, ticker "
                    "con cambio de símbolo) o un colapso real (quiebra, fraude). Si se repite el mismo ticker en varias variantes, "
                    "revisalo en TradingView. Si el Px sal. está muy por debajo del Nivel stop, fue hueco: ningún stop lo evita.")
+
+    with tab6:
+        st.markdown("Cartera simulada con la estrategia **sin stop (S0)**: cuánto se arriesga en cada operación y cuánto drawdown tendría el conjunto, "
+                    "no el promedio por operación.")
+        with st.expander("Parámetros (valores por defecto recomendados)"):
+            cap = st.number_input("Capital inicial (USD)", 1000, 10000000, 100000, 1000)
+            rk = st.number_input("Riesgo por operación (% del capital)", 0.1, 5.0, 0.5, 0.1)
+            mp = st.number_input("Máximo de posiciones simultáneas", 5, 100, 40, 1)
+            mw = st.number_input("Tope por posición (% del capital)", 2.0, 50.0, 10.0, 1.0)
+        S0c = C[(C.variante == list(VARIANTS)[0]) & C.path.notna()]
+        rows, curves = [], {}
+        for per in pers:
+            P = in_period(S0c, per)
+            if len(P) < 50:
+                continue
+            for name, mode in (("Riesgo fijo (3×ATR)", "riesgo"), ("Peso igual", "igual")):
+                eq, info = portfolio_sim(P, cap, rk, int(mp), mw, 0.1 if comm else 0.0, mode)
+                rows.append({"Período": per, "Cartera": name, **equity_stats(eq), **info})
+                curves[(per, name)] = eq
+            spy = ss.bench.get("SPY")
+            if spy is not None and len(P):
+                wk = pd.date_range(P["entrada"].min(), P["salida"].max(), freq="7D")
+                sp = spy.reindex(wk, method="ffill").dropna()
+                if len(sp) > 10:
+                    rows.append({"Período": per, "Cartera": "SPY comprar y mantener", **equity_stats(sp / sp.iloc[0] * cap)})
+        if rows:
+            show_df(pd.DataFrame(rows), hide_index=True, column_config={c_: st.column_config.NumberColumn(format="%.2f") for c_ in
+                    ["Retorno total %", "Retorno anual %", "Drawdown máx. %", "Calmar", "Volat. anual %", "Retorno/Volat.", "Años", "posiciones medias"]})
+            for per in pers:
+                cs = {n: curves[(p_, n)] for (p_, n) in curves if p_ == per}
+                if cs:
+                    st.caption(f"Curva de capital · {per}")
+                    st.line_chart(pd.DataFrame(cs))
+            st.caption("Orden de prioridad fijo: con más señales que lugares libres entran primero las de menor ATR/precio. "
+                       "Las pérdidas por huecos (−40 a −55% en una vela) no se evitan con ningún stop semanal: el tamaño por riesgo "
+                       "limita el daño a que sean posiciones chicas, pero el cálculo asume que se pierde la distancia 3×ATR, y un hueco puede pasarla. "
+                       "Sesgo de supervivencia: tickers de hoy. Informativo, no es recomendación de inversión.")
+        else:
+            st.info("Faltan operaciones S0 cerradas en estos períodos. Escaneá más lotes.")
 
     with tab4:
         st.markdown("""
