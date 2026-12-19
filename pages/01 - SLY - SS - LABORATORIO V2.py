@@ -543,8 +543,11 @@ def compute(data, H, K, fails=()):
             "P": P[["asset", "date", "up", "dn", "big"] + CKEYS]}
 
 
+VERSION = "v3-2026-12-19"     # cambiar al modificar compute(): invalida resultados viejos guardados en caché
+
+
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
-def run_all(tickers, demo, H, K):
+def run_all(tickers, demo, H, K, ver):
     data, fails = load_ohlcv(list(tickers), demo)
     return compute(data, H, K, fails)
 
@@ -587,7 +590,7 @@ def main():
     if demo:
         st.warning("Datos SINTÉTICOS: los resultados no significan nada. Sirven solo para ver cómo se ve la app.")
     with st.spinner("Descargando y calculando…"):
-        R = run_all(*ss["params"])
+        R = run_all(*ss["params"], VERSION)
     if R.get("error"):
         st.error(R["error"])
         return
