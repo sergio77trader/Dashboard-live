@@ -1,7 +1,7 @@
 """
 SLY · LABORATORIO DE PATRONES PREVIOS A GRANDES MOVIMIENTOS · cripto · diario
 
-Pregunta: ¿hay algo medible en el gráfico ANTES de que una cripto suba mucho o caiga mucho?
+Pregunta: ¿hay algo medible en el gráfico (39 patrones) ANTES de que una cripto suba mucho o caiga mucho?
 
 Definición de «grande» (sin trampas): el retorno de los próximos H días supera K veces la volatilidad HABITUAL del activo
 (desvío de sus retornos diarios del último año × raíz de H). Así «grande» es comparable entre BTC y una cripto chica.
@@ -60,6 +60,30 @@ CONDS = {
     "SQZ_VDRY": "Compresión + volumen seco",
     "SQZ_NHI": "Compresión + cerca del máximo de 90 días",
     "SQZ_NLO": "Compresión + cerca del mínimo de 90 días",
+    "BRK_HI20": "Ruptura: cierra sobre el máximo de cierres de 20 días",
+    "BRK_LO20": "Ruptura: cierra bajo el mínimo de cierres de 20 días",
+    "BRK_HI55": "Ruptura: cierra sobre el máximo de cierres de 55 días",
+    "BRK_LO55": "Ruptura: cierra bajo el mínimo de cierres de 55 días",
+    "BIGGRN": "Día fuerte alcista: retorno de hoy ≥ +2 desvíos",
+    "BIGRED": "Día fuerte bajista: retorno de hoy ≤ −2 desvíos",
+    "STK_UP": "5 cierres seguidos al alza",
+    "STK_DN": "5 cierres seguidos a la baja",
+    "RSI_HI": "RSI(14) ≥ 75 (sobrecompra)",
+    "RSI_LO": "RSI(14) ≤ 25 (sobreventa)",
+    "MACD_UP": "Cruce MACD alcista en los últimos 3 días",
+    "MACD_DN": "Cruce MACD bajista en los últimos 3 días",
+    "EMA_UP": "Cruce alcista EMA20/EMA50 en los últimos 5 días",
+    "EMA_DN": "Cruce bajista EMA20/EMA50 en los últimos 5 días",
+    "EXT_UP": "Muy por encima de su media de 200 días (≥ 1,5×)",
+    "EXT_DN": "Muy por debajo de su media de 200 días (≤ 0,7×)",
+    "WIDE": "Vela de rango amplio: rango de hoy ≥ 2 × ATR previo",
+    "NR7": "Vela de rango más angosto de los últimos 7 días",
+    "NH365": "A menos de 2% del máximo de 365 días",
+    "CRASH20": "Caída de 26% o más en 20 días",
+    "PUMP20": "Suba de 42% o más en 20 días",
+    "VEXP": "Volatilidad de 10 días ≥ 1,5 × la de 60 días (ya se expandió)",
+    "VSPK_G": "Pico de volumen con vela verde (cierra sobre apertura)",
+    "VSPK_R": "Pico de volumen con vela roja (cierra bajo apertura)",
 }
 CKEYS = list(CONDS.keys())
 OUT = [("big", "Movimiento grande (suba o caída)"), ("up", "Suba grande"), ("dn", "Caída grande")]
@@ -138,7 +162,38 @@ def build_features(df, H, K):
     ma20, sd20 = c.rolling(20).mean(), c.rolling(20).std()
     bbw = 4 * sd20 / ma20
     tr = pd.concat([h - l, (h - c.shift()).abs(), (l - c.shift()).abs()], axis=1).max(axis=1)
-    atrp = tr.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean() / c
+    atr = tr.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
+    atrp = atr / c
+    o = df["Open"].astype(float)
+    hh20, ll20 = c.shift(1).rolling(20).max(), c.shift(1).rolling(20).min()
+    hh55, ll55 = c.shift(1).rolling(55).max(), c.shift(1).rolling(55).min()
+    z1 = lr / sig60.shift(1)
+    dd_ = c.diff()
+    au = dd_.clip(lower=0).ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
+    ad = (-dd_.clip(upper=0)).ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
+    rsi = 100 - 100 / (1 + au / ad)
+    macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
+    msg = macd.ewm(span=9, adjust=False).mean()
+    cu = ((macd > msg) & (macd.shift(1) <= msg.shift(1))).astype(float)
+    cd = ((macd < msg) & (macd.shift(1) >= msg.shift(1))).astype(float)
+    e20, e50 = c.ewm(span=20, adjust=False).mean(), c.ewm(span=50, adjust=False).mean()
+    xu = ((e20 > e50) & (e20.shift(1) <= e50.shift(1))).astype(float)
+    xd = ((e20 < e50) & (e20.shift(1) >= e50.shift(1))).astype(float)
+    sma200 = c.rolling(200).mean()
+    rg = h - l
+    r20 = lr.rolling(20).sum()
+    extra = {
+        "BRK_HI20": c > hh20, "BRK_LO20": c < ll20, "BRK_HI55": c > hh55, "BRK_LO55": c < ll55,
+        "BIGGRN": z1 >= 2, "BIGRED": z1 <= -2,
+        "STK_UP": (lr > 0).astype(float).rolling(5).sum() == 5, "STK_DN": (lr < 0).astype(float).rolling(5).sum() == 5,
+        "RSI_HI": rsi >= 75, "RSI_LO": rsi <= 25,
+        "MACD_UP": cu.rolling(3).max() == 1, "MACD_DN": cd.rolling(3).max() == 1,
+        "EMA_UP": xu.rolling(5).max() == 1, "EMA_DN": xd.rolling(5).max() == 1,
+        "EXT_UP": c >= 1.5 * sma200, "EXT_DN": c <= 0.7 * sma200,
+        "WIDE": rg >= 2 * atr.shift(1), "NR7": rg <= rg.rolling(7).min(),
+        "NH365": c >= 0.98 * c.rolling(365).max(),
+        "CRASH20": r20 <= -0.30, "PUMP20": r20 >= 0.35,
+    }
     vr = (lr.rolling(10).std() / sig60).replace([np.inf, -np.inf], np.nan)
     vdry = (v.rolling(10, min_periods=5).mean() / v.rolling(100, min_periods=50).mean()).replace([np.inf, -np.inf], np.nan)
     rvol = (v / v.rolling(20, min_periods=10).mean().shift(1)).replace([np.inf, -np.inf], np.nan)
@@ -175,6 +230,11 @@ def build_features(df, H, K):
     F["SQZ_VDRY"] = sq & F["VDRY"]
     F["SQZ_NHI"] = sq & F["NHI"]
     F["SQZ_NLO"] = sq & F["NLO"]
+    for k_, s_ in extra.items():
+        F[k_] = s_.reindex(F.index).fillna(False).astype(bool)
+    F["VEXP"] = F["vr"] >= 1.5
+    F["VSPK_G"] = F["VSPK"] & (c > o).reindex(F.index).fillna(False)
+    F["VSPK_R"] = F["VSPK"] & (c < o).reindex(F.index).fillna(False)
     # resultado: desde el cierre de t hasta el cierre de t+H
     fr = (lc.shift(-H) - lc).reindex(F.index)
     ok = fr.notna()
@@ -485,8 +545,8 @@ def main():
     with st.sidebar:
         H = st.selectbox("Horizonte del movimiento (días)", [10, 20, 40], index=1,
                          help="El movimiento se mide desde el cierre de la señal hasta H días después.")
-        K = st.selectbox("«Grande» = más de … desvíos", [1.5, 2.0, 2.5], index=1,
-                         help="Desvíos de la volatilidad habitual del último año, escalados a H días. 2,0 ≈ un movimiento que normalmente ocurre ~5% de las veces.")
+        K = st.selectbox("«Grande» = más de … desvíos", [1.5, 2.0, 2.5], index=0,
+                         help="Desvíos de la volatilidad habitual del último año, escalados a H días. 1,5 da más eventos (sobre todo de caída) y es el valor recomendado; 2,0 exige movimientos más extremos. Cada combinación de H y K que corras suma pruebas: anotala.")
         demo = st.checkbox("Modo demo (datos SINTÉTICOS, solo para probar)", value=(yf is None))
         unlock = st.checkbox("🔓 Mostrar período RESERVADO", value=False, help="Solo UNA vez, con un patrón ya elegido en Diseño y Validación.")
         with st.expander("Lista de criptos"):
@@ -521,6 +581,13 @@ def main():
             nf, nc = int((vt["Veredicto"] == "FUERTE").sum()), int((vt["Veredicto"] == "CANDIDATO").sum())
             nr = int((vt["Veredicto"] == "REDUCE (filtro)").sum())
             st.subheader(f"FUERTE: {nf} · CANDIDATO: {nc} · REDUCE: {nr} · de {len(vt)} pruebas")
+            for lab, ttl in (("Suba grande", "Anticipan una SUBA grande"), ("Caída grande", "Anticipan una CAÍDA grande"),
+                             ("Movimiento grande (suba o caída)", "Anticipan un movimiento grande (sin dirección)")):
+                sel = vt[(vt["Resultado"] == lab) & vt["Veredicto"].isin(["FUERTE", "CANDIDATO"])]
+                if len(sel):
+                    st.markdown(f"**{ttl}:** " + " · ".join(f"{r['Patrón'].split(' · ')[0]} ({r['Veredicto']})" for _, r in sel.iterrows()))
+                else:
+                    st.markdown(f"**{ttl}:** ninguno todavía")
             show_df(fmt(vt), hide_index=True)
             st.download_button("⬇ CSV", vt.to_csv(index=False).encode("utf-8-sig"), "sly_patrones_veredicto.csv", "text/csv")
 
