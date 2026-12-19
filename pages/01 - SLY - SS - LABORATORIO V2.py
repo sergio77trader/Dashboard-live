@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """
 SLY · LABORATORIO DE PATRONES PREVIOS A GRANDES MOVIMIENTOS · cripto · diario
 
@@ -497,6 +498,31 @@ def scanner(P, models, base, okX):
     return pd.DataFrame(rows).sort_values("× la normal (grande)", ascending=False).reset_index(drop=True)
 
 
+# ============================== PATRÓN POR CRIPTO ==============================
+def pattern_by_asset(P, key, H):
+    """Para un patrón: en qué criptos apareció, qué pasó después y si hay una señal reciente (dentro de la ventana de H días)."""
+    last_date = P["date"].max()
+    rows = []
+    for a, g in P.groupby("asset"):
+        f = g[key].values.astype(bool)
+        valid = g["up"].notna().values
+        fv = f & valid
+        nv = int(fv.sum())
+        up = int(np.nansum(g["up"].values[fv]))
+        dn = int(np.nansum(g["dn"].values[fv]))
+        ls = g["date"].values[f][-1] if f.any() else None
+        ds = int((last_date - pd.Timestamp(ls)).days) if ls is not None else None
+        rows.append({"Cripto": a, "Días con señal": int(f.sum()), "Con resultado medido": nv,
+                     "Subas grandes después": up, "% suba": 100 * up / nv if nv else np.nan,
+                     "Caídas grandes después": dn, "% caída": 100 * dn / nv if nv else np.nan,
+                     "Última señal": pd.Timestamp(ls).date() if ls is not None else None, "Días desde la última": ds,
+                     "Señal reciente (dentro de H días)": "SÍ" if (ds is not None and ds <= H) else "no"})
+    df = pd.DataFrame(rows)
+    df["_s"] = (df["Señal reciente (dentro de H días)"] == "SÍ").astype(int)
+    df["_d"] = df["Días desde la última"].fillna(10 ** 6)
+    return df.sort_values(["_s", "_d"], ascending=[False, True]).drop(columns=["_s", "_d"]).reset_index(drop=True)
+
+
 # ============================== CÁLCULO COMPLETO ==============================
 def compute(data, H, K, fails=()):
     P = pool(data, H, K)
@@ -513,7 +539,8 @@ def compute(data, H, K, fails=()):
     es, es_n = event_study(P, mk_es)
     return {"error": None, "tabs": tabs, "model": mt, "coef": coef_table(mdl_d), "scan": sc, "es": es, "es_n": es_n,
             "assets": sorted(P["asset"].unique()), "fails": list(fails), "date_min": P["date"].min().date(),
-            "date_max": P["date"].max().date(), "rows": len(P), "H": H, "K": K}
+            "date_max": P["date"].max().date(), "rows": len(P), "H": H, "K": K,
+            "P": P[["asset", "date", "up", "dn", "big"] + CKEYS]}
 
 
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
@@ -634,6 +661,14 @@ def main():
         st.caption("El escáner usa el mismo modelo reentrenado con Diseño + Validación. «× la normal» = probabilidad estimada ÷ frecuencia histórica. Si el modelo no demostró capacidad, tomalo como descripción del estado actual, no como señal.")
         show_df(fmt(R["scan"], 2), hide_index=True)
         st.download_button("⬇ CSV", R["scan"].to_csv(index=False).encode("utf-8-sig"), "sly_patrones_escaner.csv", "text/csv")
+        st.subheader("Un patrón, cripto por cripto")
+        st.caption("Elegí un patrón (por ejemplo el CANDIDATO del Veredicto) y mirá en qué criptos apareció, qué pasó después y cuáles tienen una señal reciente. "
+                   "Un pico de volumen dura un día, por eso se mira si hubo señal dentro de los últimos H días.")
+        kk = st.selectbox("Patrón", CKEYS, index=CKEYS.index("VSPK_G"), format_func=lambda k: f"{k} · {CONDS[k]}", key="pk")
+        pa = pattern_by_asset(R["P"], kk, R["H"])
+        rec = pa[pa["Señal reciente (dentro de H días)"] == "SÍ"]
+        st.markdown("**Con señal reciente:** " + (", ".join(f"{r['Cripto']} (hace {r['Días desde la última']} d)" for _, r in rec.iterrows()) if len(rec) else "ninguna"))
+        show_df(fmt(pa, 1), hide_index=True)
 
     with t6:
         st.markdown("""
