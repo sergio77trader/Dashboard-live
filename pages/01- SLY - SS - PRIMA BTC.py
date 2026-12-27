@@ -107,3 +107,4 @@ if barstate.islastconfirmedhistory or barstate.islast
     fila(6, "Precio vs promedio " + str.tostring(tendDias) + "d", alcista ? "Arriba" : "Abajo", usaTend ? "se usa" : "solo informa", alcista ? color.lime : color.red)
     fila(7, "BTC vs promedio " + str.tostring(tendDias) + "d", btcAlc ? "Arriba" : "Abajo", usaTendB ? "se usa" : "solo informa", btcAlc ? color.lime : color.red)
     fila(8, "Señal", senal ? "Positiva" : "Negativa", "", senal ? color.lime : color.red)
+
