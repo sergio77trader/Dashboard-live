@@ -14,7 +14,10 @@ Herramienta de estudio. No es recomendación de inversión.
 import io
 import threading
 import time
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
+
+from xml.sax.saxutils import escape
 
 import numpy as np
 import pandas as pd
@@ -365,35 +368,74 @@ def color_estado(v):
 
 
 def a_excel(v):
-    """Archivo .xlsx con números y fechas reales: no depende de si Excel usa coma o punto decimal."""
-    from openpyxl.styles import Font
-    from openpyxl.utils import get_column_letter
-    v, formato = v.copy(), {}
-    for col in v.columns:
+    """Archivo .xlsx con números y fechas reales, armado sin instalar ninguna librería extra."""
+    # Estilos: 0 general, 1 título en negrita, 2 fecha, 3 tres decimales, 4 miles con un decimal, 5 entero
+    def estilo_col(col):
         if col in ("Última compra", "Última salida"):
-            v[col], formato[col] = pd.to_datetime(v[col]), "dd/mm/yyyy"
-        elif col == "Prima moneda %":
-            v[col], formato[col] = v[col].astype(float).round(3), "0.000"
-        elif col == "Precio":
-            formato[col] = "General"
-        elif col in ("Operaciones", "Días probados"):
-            formato[col] = "0"
-        elif col == "Cap. mercado (M USD)":
-            v[col], formato[col] = v[col].astype(float).round(1), "#,##0.0"
-        elif col.endswith("%") or col == "Vol 24h (M USDT)":
-            v[col], formato[col] = v[col].astype(float).round(1), "#,##0.0"
+            return 2
+        if col == "Prima moneda %":
+            return 3
+        if col in ("Operaciones", "Días probados"):
+            return 5
+        return 4 if col.endswith("%") or col in ("Cap. mercado (M USD)", "Vol 24h (M USDT)") else 0
+
+    def letra(n):
+        t = ""
+        while n:
+            n, r = divmod(n - 1, 26)
+            t = chr(65 + r) + t
+        return t
+
+    def celda(ref, x, est):
+        if x is None or pd.isna(x):
+            return ""
+        if est == 2:
+            return f'<c r="{ref}" s="2"><v>{(pd.Timestamp(x) - pd.Timestamp("1899-12-30")).days}</v></c>'
+        if isinstance(x, str):
+            return f'<c r="{ref}" s="{est}" t="inlineStr"><is><t>{escape(x)}</t></is></c>'
+        x = float(x)
+        if not np.isfinite(x):
+            return ""
+        x = round(x, {3: 3, 4: 1, 5: 0}.get(est, 12))
+        return f'<c r="{ref}" s="{est}"><v>{x!r}</v></c>'
+
+    cols = list(v.columns)
+    letras, estilos = [letra(n) for n in range(1, len(cols) + 1)], [estilo_col(c) for c in cols]
+    filas = ['<row r="1">' + "".join(celda(f"{a}1", c, 1) for a, c in zip(letras, cols)) + "</row>"]
+    for n, fila in enumerate(v.itertuples(index=False, name=None), 2):
+        filas.append(f'<row r="{n}">' + "".join(celda(f"{a}{n}", x, e) for a, x, e in zip(letras, fila, estilos)) + "</row>")
+    anchos = "".join(f'<col min="{n}" max="{n}" width="{max(12, len(c) + 4)}" customWidth="1"/>' for n, c in enumerate(cols, 1))
+    cab = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+    ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    paq = "http://schemas.openxmlformats.org/package/2006"
+    tipo = "application/vnd.openxmlformats-officedocument.spreadsheetml"
+    partes = {
+        "[Content_Types].xml": f'<Types xmlns="{paq}/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            f'<Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="{tipo}.sheet.main+xml"/>'
+            f'<Override PartName="/xl/worksheets/sheet1.xml" ContentType="{tipo}.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="{tipo}.styles+xml"/></Types>',
+        "_rels/.rels": f'<Relationships xmlns="{paq}/relationships"><Relationship Id="rId1" Type="{rel}/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+        "xl/workbook.xml": f'<workbook xmlns="{ns}" xmlns:r="{rel}"><sheets><sheet name="Prima Binance" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        "xl/_rels/workbook.xml.rels": f'<Relationships xmlns="{paq}/relationships"><Relationship Id="rId1" Type="{rel}/worksheet" Target="worksheets/sheet1.xml"/>'
+            f'<Relationship Id="rId2" Type="{rel}/styles" Target="styles.xml"/></Relationships>',
+        "xl/styles.xml": f'<styleSheet xmlns="{ns}"><numFmts count="3"><numFmt numFmtId="164" formatCode="dd/mm/yyyy"/><numFmt numFmtId="165" formatCode="0.000"/>'
+            '<numFmt numFmtId="166" formatCode="#,##0.0"/></numFmts>'
+            '<fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts>'
+            '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>'
+            '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+            '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="6">'
+            + "".join(f'<xf numFmtId="{f}" fontId="{b}" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1"/>'
+                      for f, b in ((0, 0), (0, 1), (164, 0), (165, 0), (166, 0), (1, 0)))
+            + '</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>',
+        "xl/worksheets/sheet1.xml": f'<worksheet xmlns="{ns}"><sheetViews><sheetView workbookViewId="0"><pane xSplit="1" ySplit="1" topLeftCell="B2" activePane="bottomRight" state="frozen"/>'
+            f'</sheetView></sheetViews><cols>{anchos}</cols><sheetData>{"".join(filas)}</sheetData><autoFilter ref="A1:{letras[-1]}{len(v) + 1}"/></worksheet>',
+    }
+    # Excel exige una ventana declarada para poder fijar la primera fila
+    partes["xl/workbook.xml"] = partes["xl/workbook.xml"].replace("<sheets>", "<bookViews><workbookView/></bookViews><sheets>")
     salida = io.BytesIO()
-    with pd.ExcelWriter(salida, engine="openpyxl") as w:
-        v.to_excel(w, index=False, sheet_name="Prima Binance")
-        h = w.sheets["Prima Binance"]
-        h.freeze_panes = "B2"
-        h.auto_filter.ref = h.dimensions
-        for i, col in enumerate(v.columns, 1):
-            h.cell(1, i).font = Font(bold=True)
-            h.column_dimensions[get_column_letter(i)].width = max(12, len(col) + 4)
-            if col in formato:
-                for fila in range(2, len(v) + 2):
-                    h.cell(fila, i).number_format = formato[col]
+    with zipfile.ZipFile(salida, "w", zipfile.ZIP_DEFLATED) as z:
+        for nombre, texto in partes.items():
+            z.writestr(nombre, cab + texto)
     return salida.getvalue()
 
 
@@ -547,11 +589,8 @@ def main():
               .map(color_num, subset=["Última operación %", "Desde esa compra a hoy %", "Prima moneda %", "vs media %", "Estrategia %", "Mantener %"])
               .format({**{p: "{:.1f}" for p in pct}, "Prima moneda %": "{:+.3f}", "Vol 24h (M USDT)": "{:,.1f}", "Cap. mercado (M USD)": "{:,.0f}", "Precio": "{:.6g}",
                        "Operaciones": "{:.0f}", "Días probados": "{:.0f}", "Última compra": "{:%d/%m/%Y}", "Última salida": "{:%d/%m/%Y}"}, na_rep="-"))
-    try:
-        st.download_button("Descargar Excel", a_excel(v), "prima_binance.xlsx",
-                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
-    except ImportError:
-        st.warning("Para descargar en Excel falta instalar openpyxl: agregalo en una línea de requirements.txt.")
+    st.download_button("Descargar Excel", a_excel(v), "prima_binance.xlsx",
+                       "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
     st.dataframe(estilo, use_container_width=True, height=600, hide_index=True)
     if st.session_state.get("hora") is not None:
         st.caption(f"Última descarga: {st.session_state['hora']:%d/%m/%Y %H:%M} UTC. Los precios no se actualizan solos.")
