@@ -354,6 +354,8 @@ h1 { color:#E65100; font-weight:800; border-bottom:3px solid #E65100; }
 .stProgress > div > div > div > div { background-color:#E65100; }
 .caja { background:#FFF3E0; padding:12px 15px; border-radius:8px; border-left:5px solid #E64A19; margin-bottom:10px; color:#1C1E21; }
 .caja b { color:#BF360C; }
+/* Se oculta la descarga CSV propia de Streamlit: usa punto decimal y el Excel en español la lee mal */
+[data-testid="stElementToolbarButton"]:has(button[aria-label="Download as CSV"]), button[aria-label="Download as CSV"] { display:none !important; }
 </style>"""
 VERDE, ROJO, AMARILLO = "background-color:#C8E6C9;color:#1B5E20;font-weight:bold", "background-color:#FFCDD2;color:#B71C1C;font-weight:bold", "background-color:#FFF9C4;color:#827717;font-weight:bold"
 
@@ -396,7 +398,7 @@ def a_excel(v):
 
 
 def color_num(v):
-    return "" if pd.isna(v) else ("color:#1B5E20" if v > 0 else "color:#B71C1C")
+    return "" if pd.isna(v) else ("color:#2E9E44" if v > 0 else "color:#E5484D")   # se leen en tema claro y oscuro
 
 
 def descargar(bases, historial_propio, en_cb):
@@ -545,12 +547,12 @@ def main():
               .map(color_num, subset=["Última operación %", "Desde esa compra a hoy %", "Prima moneda %", "vs media %", "Estrategia %", "Mantener %"])
               .format({**{p: "{:.1f}" for p in pct}, "Prima moneda %": "{:+.3f}", "Vol 24h (M USDT)": "{:,.1f}", "Cap. mercado (M USD)": "{:,.0f}", "Precio": "{:.6g}",
                        "Operaciones": "{:.0f}", "Días probados": "{:.0f}", "Última compra": "{:%d/%m/%Y}", "Última salida": "{:%d/%m/%Y}"}, na_rep="-"))
-    st.dataframe(estilo, use_container_width=True, height=600, hide_index=True)
     try:
         st.download_button("Descargar Excel", a_excel(v), "prima_binance.xlsx",
-                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", type="primary")
     except ImportError:
         st.warning("Para descargar en Excel falta instalar openpyxl: agregalo en una línea de requirements.txt.")
+    st.dataframe(estilo, use_container_width=True, height=600, hide_index=True)
     if st.session_state.get("hora") is not None:
         st.caption(f"Última descarga: {st.session_state['hora']:%d/%m/%Y %H:%M} UTC. Los precios no se actualizan solos.")
     st.caption("Simulación sin apalancar, con 0,1% de comisión por compra y por venta. Solo incluye monedas que hoy siguen cotizando, y eso mejora los resultados. No es recomendación de inversión.")
