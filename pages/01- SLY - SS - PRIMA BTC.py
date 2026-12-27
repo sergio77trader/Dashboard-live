@@ -11,6 +11,7 @@ La señal se calcula con velas cerradas (00:00 UTC) y la operación se simula en
 Solo largo, sin apalancar. Solo lee datos públicos: no usa claves ni envía órdenes.
 Herramienta de estudio. No es recomendación de inversión.
 """
+import io
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -361,6 +362,39 @@ def color_estado(v):
     return {"COMPRA NUEVA": VERDE, "DENTRO": VERDE, "SALIDA NUEVA": AMARILLO, "AFUERA": ROJO}.get(v, "")
 
 
+def a_excel(v):
+    """Archivo .xlsx con números y fechas reales: no depende de si Excel usa coma o punto decimal."""
+    from openpyxl.styles import Font
+    from openpyxl.utils import get_column_letter
+    v, formato = v.copy(), {}
+    for col in v.columns:
+        if col in ("Última compra", "Última salida"):
+            v[col], formato[col] = pd.to_datetime(v[col]), "dd/mm/yyyy"
+        elif col == "Prima moneda %":
+            v[col], formato[col] = v[col].astype(float).round(3), "0.000"
+        elif col == "Precio":
+            formato[col] = "General"
+        elif col in ("Operaciones", "Días probados"):
+            formato[col] = "0"
+        elif col == "Cap. mercado (M USD)":
+            v[col], formato[col] = v[col].astype(float).round(1), "#,##0.0"
+        elif col.endswith("%") or col == "Vol 24h (M USDT)":
+            v[col], formato[col] = v[col].astype(float).round(1), "#,##0.0"
+    salida = io.BytesIO()
+    with pd.ExcelWriter(salida, engine="openpyxl") as w:
+        v.to_excel(w, index=False, sheet_name="Prima Binance")
+        h = w.sheets["Prima Binance"]
+        h.freeze_panes = "B2"
+        h.auto_filter.ref = h.dimensions
+        for i, col in enumerate(v.columns, 1):
+            h.cell(1, i).font = Font(bold=True)
+            h.column_dimensions[get_column_letter(i)].width = max(12, len(col) + 4)
+            if col in formato:
+                for fila in range(2, len(v) + 2):
+                    h.cell(fila, i).number_format = formato[col]
+    return salida.getvalue()
+
+
 def color_num(v):
     return "" if pd.isna(v) else ("color:#1B5E20" if v > 0 else "color:#B71C1C")
 
@@ -512,7 +546,11 @@ def main():
               .format({**{p: "{:.1f}" for p in pct}, "Prima moneda %": "{:+.3f}", "Vol 24h (M USDT)": "{:,.1f}", "Cap. mercado (M USD)": "{:,.0f}", "Precio": "{:.6g}",
                        "Operaciones": "{:.0f}", "Días probados": "{:.0f}", "Última compra": "{:%d/%m/%Y}", "Última salida": "{:%d/%m/%Y}"}, na_rep="-"))
     st.dataframe(estilo, use_container_width=True, height=600, hide_index=True)
-    st.download_button("Descargar CSV", v.to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig"), "prima_binance.csv", "text/csv")
+    try:
+        st.download_button("Descargar Excel", a_excel(v), "prima_binance.xlsx",
+                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    except ImportError:
+        st.warning("Para descargar en Excel falta instalar openpyxl: agregalo en una línea de requirements.txt.")
     if st.session_state.get("hora") is not None:
         st.caption(f"Última descarga: {st.session_state['hora']:%d/%m/%Y %H:%M} UTC. Los precios no se actualizan solos.")
     st.caption("Simulación sin apalancar, con 0,1% de comisión por compra y por venta. Solo incluye monedas que hoy siguen cotizando, y eso mejora los resultados. No es recomendación de inversión.")
