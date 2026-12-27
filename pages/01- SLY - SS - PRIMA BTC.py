@@ -125,6 +125,37 @@ def cierres_coinbase(producto, desde):
     return s.sort_index()
 
 
+def numero(x):
+    try:
+        return float(x)
+    except (TypeError, ValueError):
+        return np.nan
+
+
+def capitalizacion(prod, precio):
+    """Capitalización en dólares: precio x monedas en circulación (Binance). Si Binance no la da, CoinGecko."""
+    cap = {}
+    for b, x in prod.items():
+        v = numero(x.get("cs")) * precio.get(b + "USDT", np.nan)
+        if v > 0:
+            cap[b] = v
+    if cap:
+        return cap
+    for pagina in range(1, 5):
+        try:
+            r = pedir("https://api.coingecko.com/api/v3/coins/markets",
+                      {"vs_currency": "usd", "order": "market_cap_desc", "per_page": 250, "page": pagina}, 2)
+        except Exception:
+            break
+        for x in r:
+            b, px, v = x["symbol"].upper(), numero(x.get("current_price")), numero(x.get("market_cap"))
+            ref = precio.get(b + "USDT", np.nan)
+            # Hay símbolos repetidos: solo se acepta si el precio coincide con el de Binance
+            if b not in cap and v > 0 and abs(px / ref - 1) < 0.1:
+                cap[b] = v
+    return cap
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def universo():
     """Pares spot contra USDT en Binance, sin acciones tokenizadas, estables ni commodities."""
@@ -132,10 +163,13 @@ def universo():
     bases = [x["baseAsset"] for x in info if x["quoteAsset"] == "USDT" and x["status"] == "TRADING"]
     try:
         prod = pedir("https://www.binance.com/bapi/asset/v2/public/asset-service/product/get-products?includeEtf=true")
-        tags = {x["b"]: (x.get("tags") or []) for x in prod["data"] if x.get("q") == "USDT"}
+        prod = {x["b"]: x for x in prod["data"] if x.get("q") == "USDT"}
     except Exception:
-        tags = {}
-    vol = {x["symbol"]: float(x["quoteVolume"]) for x in binance("/api/v3/ticker/24hr")}
+        prod = {}
+    tags = {b: (x.get("tags") or []) for b, x in prod.items()}
+    ticker = binance("/api/v3/ticker/24hr")
+    vol = {x["symbol"]: float(x["quoteVolume"]) for x in ticker}
+    cap = capitalizacion(prod, {x["symbol"]: float(x["lastPrice"]) for x in ticker if float(x["lastPrice"]) > 0})
     filas, fuera = [], 0
     for b in bases:
         t = tags.get(b)
@@ -144,7 +178,7 @@ def universo():
             fuera += 1
             continue
         sector = next((NOMBRE_SECTOR[k] for k in (t or []) if k in NOMBRE_SECTOR), "OTROS")
-        filas.append({"base": b, "sector": "LÍDERES" if b in ("BTC", "ETH") else sector, "vol": vol.get(b + "USDT", 0.0)})
+        filas.append({"base": b, "sector": "LÍDERES" if b in ("BTC", "ETH") else sector, "vol": vol.get(b + "USDT", 0.0), "cap": cap.get(b, np.nan)})
     u = pd.DataFrame(filas).sort_values("vol", ascending=False).reset_index(drop=True)
     return u, fuera, bool(tags)
 
@@ -274,7 +308,8 @@ def analizar(datos, uni, cfg, periodo, dias_prima, dias_tend, btc, cb_btc, usdt)
     info = uni.set_index("base")
     filas = []
     for base, (d, motivo) in datos.items():
-        f = {"Activo": base, "Sector": info["sector"].get(base, "OTROS"), "Vol 24h (M USDT)": info["vol"].get(base, np.nan) / 1e6}
+        f = {"Activo": base, "Sector": info["sector"].get(base, "OTROS"), "Vol 24h (M USDT)": info["vol"].get(base, np.nan) / 1e6,
+             "Cap. mercado (M USD)": info["cap"].get(base, np.nan) / 1e6}
         if d is None:
             filas.append({**f, "Estado": "SIN CÁLCULO", "Motivo": motivo})
             continue
@@ -304,7 +339,7 @@ def analizar(datos, uni, cfg, periodo, dias_prima, dias_tend, btc, cb_btc, usdt)
             aviso = "Sin datos en el período elegido"
         f["Motivo"] = "Poco historial: menos de 1 año" if aviso == "OK" and r and r["dias"] < 365 else aviso
         filas.append(f)
-    cols = ["Activo", "Sector", "Estado", "Última compra", "Última salida", "Última operación %", "Desde esa compra a hoy %", "Precio", "Prima moneda %", "vs media %",
+    cols = ["Activo", "Cap. mercado (M USD)", "Sector", "Estado", "Última compra", "Última salida", "Última operación %", "Desde esa compra a hoy %", "Precio", "Prima moneda %", "vs media %",
             "Estrategia %", "Mantener %", "Peor caída %", "Caída mantener %", "Operaciones", "Ganadas %", "Días probados",
             "Vol 24h (M USDT)", "Motivo"]
     return pd.DataFrame(filas).reindex(columns=cols), sb
@@ -370,12 +405,16 @@ def main():
         st.header("Configuración")
         cfg = st.selectbox("Estrategia", list(CONFIGS), index=0)
         periodo = st.selectbox("Período a probar", list(PERIODOS), index=0)
+        orden = st.selectbox("Ordenar por", ["Capitalización de mercado", "Volumen en 24 h"], index=0)
+        por_cap = orden == "Capitalización de mercado"
         with st.expander("Ajustes"):
             dias_prima = st.number_input("Días de promedio de la prima", 1, 100, 10)
             dias_tend = st.number_input("Días del promedio de tendencia", 20, 400, 200)
             vol_min = st.number_input("Volumen mínimo en 24 h (millones de USDT)", 0.0, 1000.0, 0.0, 0.5)
-        lista = uni[uni["vol"] >= vol_min * 1e6]["base"].tolist()
-        st.caption(f"{len(lista)} criptomonedas, de mayor a menor volumen. Quedaron afuera {fuera} pares: acciones tokenizadas, estables y commodities.")
+        lista = uni[uni["vol"] >= vol_min * 1e6].sort_values(["cap", "vol"] if por_cap else ["vol"], ascending=False)["base"].tolist()
+        st.caption(f"{len(lista)} criptomonedas, de mayor a menor {'capitalización' if por_cap else 'volumen'}. Quedaron afuera {fuera} pares: acciones tokenizadas, estables y commodities.")
+        if por_cap and uni["cap"].isna().all():
+            st.warning("No pude leer la capitalización de mercado: se ordena por volumen.")
         if not con_tags:
             st.warning("Binance no devolvió las etiquetas: el filtro de acciones se hizo por nombre y puede fallar en alguna.")
 
@@ -403,7 +442,7 @@ def main():
         st.rerun()
 
     # Se recalcula solo si cambian los datos o la configuración, no con cada filtro de la tabla
-    clave = ("v2", cfg, periodo, dias_prima, dias_tend, len(st.session_state["datos"]), str(st.session_state.get("hora")), str(hoy_utc()), btc["close"].iloc[-1])
+    clave = ("v3", cfg, periodo, dias_prima, dias_tend, len(st.session_state["datos"]), str(st.session_state.get("hora")), str(hoy_utc()), btc["close"].iloc[-1])
     if st.session_state.get("clave") != clave:
         with st.spinner("Calculando..."):
             st.session_state["tabla"] = analizar(st.session_state["datos"], uni, cfg, periodo, dias_prima, dias_tend, btc, cb_btc, usdt)
@@ -466,12 +505,11 @@ def main():
     if est: v = v[v["Estado"].isin(est)]
     if sec: v = v[v["Sector"].isin(sec)]
     if un_anio: v = v[v["Días probados"] >= 365]
-    orden = {"COMPRA NUEVA": 0, "DENTRO": 1, "SALIDA NUEVA": 2, "AFUERA": 3, "SIN CÁLCULO": 4}
-    v = v.assign(_o=v["Estado"].map(orden)).sort_values(["_o", "Vol 24h (M USDT)"], ascending=[True, False]).drop(columns="_o").reset_index(drop=True)
+    v = v.sort_values(["Cap. mercado (M USD)", "Vol 24h (M USDT)"] if por_cap else ["Vol 24h (M USDT)"], ascending=False).reset_index(drop=True)
     pct = ["Última operación %", "Desde esa compra a hoy %", "vs media %", "Estrategia %", "Mantener %", "Peor caída %", "Caída mantener %", "Ganadas %"]
     estilo = (v.style.map(color_estado, subset=["Estado"])
               .map(color_num, subset=["Última operación %", "Desde esa compra a hoy %", "Prima moneda %", "vs media %", "Estrategia %", "Mantener %"])
-              .format({**{p: "{:.1f}" for p in pct}, "Prima moneda %": "{:+.3f}", "Vol 24h (M USDT)": "{:,.1f}", "Precio": "{:.6g}",
+              .format({**{p: "{:.1f}" for p in pct}, "Prima moneda %": "{:+.3f}", "Vol 24h (M USDT)": "{:,.1f}", "Cap. mercado (M USD)": "{:,.0f}", "Precio": "{:.6g}",
                        "Operaciones": "{:.0f}", "Días probados": "{:.0f}", "Última compra": "{:%d/%m/%Y}", "Última salida": "{:%d/%m/%Y}"}, na_rep="-"))
     st.dataframe(estilo, use_container_width=True, height=600, hide_index=True)
     st.download_button("Descargar CSV", v.to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig"), "prima_binance.csv", "text/csv")
