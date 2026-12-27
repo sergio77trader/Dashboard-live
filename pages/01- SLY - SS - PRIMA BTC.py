@@ -246,7 +246,7 @@ def backtest(velas, senal, ok, desde, hasta):
             cap *= 1 - COMISION
         elif ent is not None and not s[i]:
             cap *= o[i + 1] / ent * (1 - COMISION)
-            ops.append((idx[k_ent], idx[i + 1], o[i + 1] / ent * (1 - COMISION) ** 2 - 1))
+            ops.append((idx[k_ent], idx[i + 1], ent, o[i + 1] / ent * (1 - COMISION) ** 2 - 1))
             ent = None
         if i + 1 <= ult + 1:
             curva.append(cap if ent is None else cap * c[i + 1] / ent)
@@ -255,13 +255,16 @@ def backtest(velas, senal, ok, desde, hasta):
     curva = np.array(curva)
     c = d["close"].values
     mant = c[i0:ult + 1] / c[i0]
+    # Última operación: la que sigue abierta o, si no hay, la última cerrada
+    if ent is not None:
+        ult_op = (idx[k_ent], None, ent, c[-1] / ent * (1 - COMISION) - 1)
+    else:
+        ult_op = ops[-1] if ops else None
     return {
         "resultado": (curva[-1] - 1) * 100, "caida": (curva / np.maximum.accumulate(curva) - 1).min() * 100,
         "mantener": (mant[-1] - 1) * 100, "caida_mant": (mant / np.maximum.accumulate(mant) - 1).min() * 100,
         "ops": len(ops), "ganadas": sum(r > 0 for *_, r in ops), "dias": ult - i0,
-        "dentro": ent is not None, "entrada": idx[k_ent] if ent is not None else None,
-        "pnl": (c[-1] / ent - 1) * 100 if ent is not None else None,
-        "ultima_salida": ops[-1][1] if ops else None,
+        "ultima": ult_op,
     }
 
 
@@ -283,11 +286,13 @@ def analizar(datos, uni, cfg, periodo, dias_prima, dias_tend, btc, cb_btc, usdt)
         hoy, ayer = bool(s.iloc[-1]), bool(s.iloc[-2])
         estado = ("COMPRA NUEVA" if not ayer else "DENTRO") if hoy else ("SALIDA NUEVA" if ayer else "AFUERA")
         actual = backtest(d["velas"], s, ok, "2021-06-01", None)      # estado de hoy, sin depender del período elegido
+        op = actual["ultima"] if actual else None
         r = backtest(d["velas"], s, ok, desde, hasta)
         f.update({
             "Estado": estado, "Precio": d["velas"]["close"].iloc[-1],
-            "Entrada": actual["entrada"] if actual and hoy else None, "PnL actual %": actual["pnl"] if actual and hoy else np.nan,
-            "Última salida": actual["ultima_salida"] if actual and not hoy else None,
+            "Última compra": op[0] if op else None, "Última salida": op[1] if op else None,
+            "Última operación %": op[3] * 100 if op else np.nan,
+            "Desde esa compra a hoy %": (d["velas"]["close"].iloc[-1] / op[2] - 1) * 100 if op else np.nan,
             "Prima moneda %": pm.iloc[-1],
             "vs media %": (c.iloc[-1] / media.iloc[-1] - 1) * 100 if media.notna().iloc[-1] else np.nan,
         })
@@ -299,7 +304,7 @@ def analizar(datos, uni, cfg, periodo, dias_prima, dias_tend, btc, cb_btc, usdt)
             aviso = "Sin datos en el período elegido"
         f["Motivo"] = "Poco historial: menos de 1 año" if aviso == "OK" and r and r["dias"] < 365 else aviso
         filas.append(f)
-    cols = ["Activo", "Sector", "Estado", "Entrada", "PnL actual %", "Última salida", "Precio", "Prima moneda %", "vs media %",
+    cols = ["Activo", "Sector", "Estado", "Última compra", "Última salida", "Última operación %", "Desde esa compra a hoy %", "Precio", "Prima moneda %", "vs media %",
             "Estrategia %", "Mantener %", "Peor caída %", "Caída mantener %", "Operaciones", "Ganadas %", "Días probados",
             "Vol 24h (M USDT)", "Motivo"]
     return pd.DataFrame(filas).reindex(columns=cols), sb
@@ -398,7 +403,7 @@ def main():
         st.rerun()
 
     # Se recalcula solo si cambian los datos o la configuración, no con cada filtro de la tabla
-    clave = (cfg, periodo, dias_prima, dias_tend, len(st.session_state["datos"]), str(st.session_state.get("hora")), str(hoy_utc()), btc["close"].iloc[-1])
+    clave = ("v2", cfg, periodo, dias_prima, dias_tend, len(st.session_state["datos"]), str(st.session_state.get("hora")), str(hoy_utc()), btc["close"].iloc[-1])
     if st.session_state.get("clave") != clave:
         with st.spinner("Calculando..."):
             st.session_state["tabla"] = analizar(st.session_state["datos"], uni, cfg, periodo, dias_prima, dias_tend, btc, cb_btc, usdt)
@@ -432,6 +437,16 @@ def main():
         x[3].metric("Le ganaron a mantener", f"{(ok['Estrategia %'] > ok['Mantener %']).sum()} de {len(ok)}")
         x[4].metric("Peor caída del medio", f"{ok['Peor caída %'].median():.0f}%")
 
+    con_op = tabla[tabla["Última operación %"].notna()]
+    if len(con_op):
+        ult, sin_salir = con_op["Última operación %"], con_op["Desde esa compra a hoy %"]
+        st.markdown("**Última señal de compra de cada moneda**")
+        y = st.columns(3)
+        y[0].metric("Ganaron en la última operación", f"{(ult > 0).sum()} de {len(ult)}")
+        y[1].metric("Última operación: moneda del medio", f"{ult.median():+.1f}%")
+        y[2].metric("Sin salir, desde esa compra a hoy", f"{sin_salir.median():+.1f}%")
+        st.caption("Última operación: lo ganado o perdido entre la compra y la salida, con comisiones. Si sigue abierta, hasta ahora. No depende del período elegido.")
+
     activas = tabla[tabla["Estado"].isin(["COMPRA NUEVA", "DENTRO"])]
     if len(activas):
         st.subheader(f"Con señal activa: {len(activas)}")
@@ -453,11 +468,11 @@ def main():
     if un_anio: v = v[v["Días probados"] >= 365]
     orden = {"COMPRA NUEVA": 0, "DENTRO": 1, "SALIDA NUEVA": 2, "AFUERA": 3, "SIN CÁLCULO": 4}
     v = v.assign(_o=v["Estado"].map(orden)).sort_values(["_o", "Vol 24h (M USDT)"], ascending=[True, False]).drop(columns="_o").reset_index(drop=True)
-    pct = ["PnL actual %", "vs media %", "Estrategia %", "Mantener %", "Peor caída %", "Caída mantener %", "Ganadas %"]
+    pct = ["Última operación %", "Desde esa compra a hoy %", "vs media %", "Estrategia %", "Mantener %", "Peor caída %", "Caída mantener %", "Ganadas %"]
     estilo = (v.style.map(color_estado, subset=["Estado"])
-              .map(color_num, subset=["PnL actual %", "Prima moneda %", "vs media %", "Estrategia %", "Mantener %"])
+              .map(color_num, subset=["Última operación %", "Desde esa compra a hoy %", "Prima moneda %", "vs media %", "Estrategia %", "Mantener %"])
               .format({**{p: "{:.1f}" for p in pct}, "Prima moneda %": "{:+.3f}", "Vol 24h (M USDT)": "{:,.1f}", "Precio": "{:.6g}",
-                       "Operaciones": "{:.0f}", "Días probados": "{:.0f}", "Entrada": "{:%d/%m/%Y}", "Última salida": "{:%d/%m/%Y}"}, na_rep="-"))
+                       "Operaciones": "{:.0f}", "Días probados": "{:.0f}", "Última compra": "{:%d/%m/%Y}", "Última salida": "{:%d/%m/%Y}"}, na_rep="-"))
     st.dataframe(estilo, use_container_width=True, height=600, hide_index=True)
     st.download_button("Descargar CSV", v.to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig"), "prima_binance.csv", "text/csv")
     if st.session_state.get("hora") is not None:
