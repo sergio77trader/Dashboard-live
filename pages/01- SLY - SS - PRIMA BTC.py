@@ -1,110 +1,469 @@
-//@version=6
-// PRIMA DE COINBASE - RESTO DE LAS CRIPTOMONEDAS. Solo largo, sin apalancar.
-// Usar en un par contra USDT de Binance (por ejemplo BINANCE:ETHUSDT), gráfico de 1 día (1D).
-// La moneda se detecta sola: compara COINBASE:XXXUSD con BINANCE:XXXUSDT, corregido por el valor de USDT.
-// La señal se calcula al cierre del día y la operación se hace en la apertura siguiente.
-// Herramienta de estudio. No es recomendación de inversión.
-strategy("Prima de Coinbase - Altcoins", shorttitle="Prima ALT", overlay=false, initial_capital=1000, default_qty_type=strategy.percent_of_equity, default_qty_value=100, commission_type=strategy.commission.percent, commission_value=0.1, pyramiding=0, margin_long=100, calc_on_every_tick=false)
+"""
+SLY | PRIMA DE COINBASE - UNIVERSO BINANCE (por lotes, velas de 1 día)
 
-// ---------- Configuración ----------
-string C_BTM = "Prima de BTC + tendencia de BTC"
-string C_BT  = "Prima de BTC"
-string C_PRO = "Prima de la moneda"
-string C_PRM = "Prima de la moneda + su tendencia"
-string C_AMB = "Las dos primas"
-string C_TEN = "Solo tendencia de la moneda (control)"
-string P_ETF = "Desde los ETF (marzo 2024 a hoy)"
-string P_PRE = "Antes de los ETF (junio 2021 a enero 2024)"
-string P_TOD = "Todo (junio 2021 a hoy)"
+Ejecutar:  streamlit run monitor_prima_binance.py
+Necesita:  pip install streamlit pandas numpy requests
 
-string cfg = input.string(C_BTM, "Configuración", options=[C_BTM, C_BT, C_PRO, C_PRM, C_AMB, C_TEN], group="1. Elegí acá")
-string per = input.string(P_TOD, "Período a probar", options=[P_ETF, P_PRE, P_TOD], group="1. Elegí acá")
-int n        = input.int(10, "Días de promedio de la prima", minval=1, maxval=100, group="2. Ajustes")
-int tendDias = input.int(200, "Días del promedio de tendencia", minval=20, maxval=400, group="2. Ajustes")
+Regla por defecto: estar en la moneda cuando
+  1) la prima de BTC en Coinbase (promedio de 10 días, corregida por USDT) es positiva, y
+  2) BTC está sobre su promedio de 200 días.
+La señal se calcula con velas cerradas (00:00 UTC) y la operación se simula en la apertura siguiente.
+Solo largo, sin apalancar. Solo lee datos públicos: no usa claves ni envía órdenes.
+Herramienta de estudio. No es recomendación de inversión.
+"""
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 
-if not (timeframe.isdaily and timeframe.multiplier == 1)
-    runtime.error("Poné el gráfico en 1 día (1D).")
-if syminfo.type != "crypto"
-    runtime.error("Usalo en una criptomoneda, por ejemplo BINANCE:ETHUSDT.")
+import numpy as np
+import pandas as pd
+import requests
+import streamlit as st
 
-bool usaPropia = cfg == C_PRO or cfg == C_PRM or cfg == C_AMB
-bool usaBTC    = cfg == C_BTM or cfg == C_BT or cfg == C_AMB
-bool usaTend   = cfg == C_PRM or cfg == C_TEN
-bool usaTendB  = cfg == C_BTM
+# ─────────────────────────────────────────────
+# PARÁMETROS
+# ─────────────────────────────────────────────
+BINANCE = ["https://api.binance.com", "https://data-api.binance.vision"]
+COINBASE = "https://api.exchange.coinbase.com"
+INICIO_DATOS = pd.Timestamp("2020-10-01")   # deja margen para el promedio de 200 días
+COMISION = 0.001                            # 0,1% en cada compra y en cada venta
 
-int desde = per == P_ETF ? timestamp("01 Mar 2024 00:00 +0000") : timestamp("01 Jun 2021 00:00 +0000")
-int hasta = per == P_PRE ? timestamp("11 Jan 2024 00:00 +0000") : timestamp("01 Jan 2035 00:00 +0000")
-bool enFecha = time >= desde and time < hasta
+CONFIGS = {
+    # nombre: (usa prima BTC, usa prima propia, usa tendencia BTC, usa tendencia propia)
+    "Prima de BTC + tendencia de BTC":       (True,  False, True,  False),
+    "Prima de BTC":                          (True,  False, False, False),
+    "Prima de la moneda":                    (False, True,  False, False),
+    "Prima de la moneda + su tendencia":     (False, True,  False, True),
+    "Las dos primas":                        (True,  True,  False, False),
+    "Solo tendencia de la moneda (control)": (False, False, False, True),
+}
+PERIODOS = {
+    "Todo (junio 2021 a hoy)":                   ("2021-06-01", None),
+    "Desde los ETF (marzo 2024 a hoy)":          ("2024-03-01", None),
+    "Antes de los ETF (junio 2021 a enero 2024)": ("2021-06-01", "2024-01-11"),
+}
+EXCLUIR_TAGS = {"bStocks", "stablecoin", "tCommodities"}
+ESTABLES = {"USDC", "FDUSD", "TUSD", "USDP", "DAI", "USDE", "USDS", "USD1", "RLUSD", "XUSD", "BFUSD", "RWUSD",
+            "EUR", "EURI", "AEUR", "USTC", "PAXG", "XAUT", "KGST", "U", "FRAX"}
+CRIPTO_CON_B = {"BNB", "DGB", "TRB", "CKB", "SHIB", "ARB", "BB", "YB", "BOB"}
+NOMBRE_SECTOR = {"Layer1_Layer2": "LAYER 1 / 2", "defi": "DEFI", "Meme": "MEMES", "AI": "IA",
+                 "Gaming": "JUEGOS", "NFT": "NFT", "RWA": "RWA", "Payments": "PAGOS",
+                 "Infrastructure": "INFRAESTRUCTURA", "storage-zone": "ALMACENAMIENTO", "fan_token": "FAN TOKENS"}
 
-// ---------- Datos ----------
-string base = syminfo.basecurrency
-float us  = request.security("COINBASE:USDTUSD", "D", close)
-float cbA = request.security("COINBASE:" + base + "USD", "D", close, ignore_invalid_symbol=true)
-float bnA = request.security("BINANCE:" + base + "USDT", "D", close, ignore_invalid_symbol=true)
-float cbB = request.security("COINBASE:BTCUSD", "D", close)
-float bnB = request.security("BINANCE:BTCUSDT", "D", close)
 
-float primaA = (cbA / (bnA * us) - 1) * 100
-float primaB = (cbB / (bnB * us) - 1) * 100
-float pmA    = ta.sma(primaA, n)
-float pmB    = ta.sma(primaB, n)
-float mediaT = ta.sma(close, tendDias)
-bool alcista = close > mediaT
-float mediaB = request.security("BINANCE:BTCUSDT", "D", ta.sma(close, tendDias))
-bool btcAlc  = bnB > mediaB
+# ─────────────────────────────────────────────
+# DESCARGA
+# ─────────────────────────────────────────────
+_hilo = threading.local()
 
-if barstate.islastconfirmedhistory and usaPropia and na(primaA)
-    runtime.error("Esta moneda no tiene par en dólares en Coinbase o contra USDT en Binance. Elegí 'Prima de BTC' o probá otra.")
 
-// Se espera a tener datos de lo que usa la configuración elegida
-bool hayDatos = (not usaPropia or not na(pmA)) and (not usaBTC or not na(pmB)) and (not usaTend or not na(mediaT)) and (not usaTendB or not na(mediaB))
-bool senal = hayDatos and (not usaPropia or pmA > 0) and (not usaBTC or pmB > 0) and (not usaTend or alcista) and (not usaTendB or btcAlc)
+def sesion():
+    """Una conexión por hilo: abrirla de nuevo en cada pedido es muy lento en Coinbase."""
+    if not hasattr(_hilo, "s"):
+        _hilo.s = requests.Session()
+    return _hilo.s
 
-// ---------- Operaciones ----------
-// Tamaño fijo: todo el capital, sin apalancar (no depende de la pestaña Propiedades). 0,5% de margen para comisión y apertura.
-float cantidad = math.max(strategy.equity, 0) * 0.995 / close
-if enFecha and senal and strategy.position_size == 0 and cantidad > 0
-    strategy.entry("Compra", strategy.long, qty=cantidad, alert_message="Señal de estar en la moneda")
-if strategy.position_size > 0 and (not senal or not enFecha)
-    string motivo = not enFecha ? "Fin del período" : usaTend and not alcista ? "Bajo la media" : usaTendB and not btcAlc ? "BTC bajo la media" : usaBTC and not (pmB > 0) ? "Prima BTC negativa" : "Prima negativa"
-    strategy.close("Compra", comment=motivo, alert_message="Señal de salir de la moneda")
 
-// ---------- Comparación con mantener (desde el primer día con datos) ----------
-var float bh0 = na
-var float bhU = na
-var float bhPk = na
-var float bhDD = 0.0
-var float eqPk = na
-var float eqDD = 0.0
-if enFecha and hayDatos
-    if na(bh0)
-        bh0 := close
-    bhU := close / bh0
-    bhPk := na(bhPk) ? bhU : math.max(bhPk, bhU)
-    bhDD := math.min(bhDD, bhU / bhPk - 1)
-    eqPk := na(eqPk) ? strategy.equity : math.max(eqPk, strategy.equity)
-    eqDD := math.min(eqDD, strategy.equity / eqPk - 1)
+def pedir(url, params=None, intentos=5):
+    """GET con reintentos. Respeta el freno que pide el exchange (429/418)."""
+    error = None
+    for k in range(intentos):
+        try:
+            r = sesion().get(url, params=params, timeout=20)
+            if r.status_code == 200:
+                return r.json()
+            if r.status_code in (429, 418):
+                time.sleep(min(int(r.headers.get("Retry-After", 5)), 60))
+            elif 400 <= r.status_code < 500:
+                raise ValueError(f"HTTP {r.status_code}: {r.text[:120]}")
+            error = RuntimeError(f"HTTP {r.status_code}")
+        except requests.RequestException as e:
+            error = e
+        time.sleep(0.6 * (k + 1))
+    raise error
 
-// ---------- Dibujo ----------
-plot(pmA, "Prima de la moneda (%)", color=pmA > 0 ? color.teal : color.red, linewidth=2)
-plot(pmB, "Prima de BTC (%)", color=color.orange, linewidth=1)
-hline(0, "Cero", color=color.gray)
-plot(usaTend ? mediaT : na, "Promedio de tendencia", color=color.orange, linewidth=2, force_overlay=true)
-bgcolor(enFecha and strategy.position_size > 0 ? color.new(color.teal, 88) : na, title="Dentro", force_overlay=true)
 
-var table t = table.new(position.top_right, 3, 9, bgcolor=color.new(color.black, 15), border_width=1, border_color=color.new(color.gray, 60), force_overlay=true)
-fila(int r, string a, string b, string c, color col) =>
-    table.cell(t, 0, r, a, text_color=color.white, text_halign=text.align_left, text_size=size.small)
-    table.cell(t, 1, r, b, text_color=col, text_size=size.small)
-    table.cell(t, 2, r, c, text_color=color.silver, text_size=size.small)
-if barstate.islastconfirmedhistory or barstate.islast
-    fila(0, base + " - " + cfg, "Estrategia", "Mantener", color.white)
-    fila(1, "Resultado", str.tostring((strategy.equity / strategy.initial_capital - 1) * 100, "0.0") + "%", str.tostring((bhU - 1) * 100, "0.0") + "%", color.aqua)
-    fila(2, "Peor caída (cierres)", str.tostring(eqDD * 100, "0.0") + "%", str.tostring(bhDD * 100, "0.0") + "%", color.aqua)
-    fila(3, "Operaciones cerradas", str.tostring(strategy.closedtrades), "", color.aqua)
-    fila(4, "Prima de " + base, na(pmA) ? "sin dato" : str.tostring(pmA, "0.0000") + "%", usaPropia ? "se usa" : "solo informa", pmA > 0 ? color.lime : color.red)
-    fila(5, "Prima de BTC", str.tostring(pmB, "0.0000") + "%", usaBTC ? "se usa" : "solo informa", pmB > 0 ? color.lime : color.red)
-    fila(6, "Precio vs promedio " + str.tostring(tendDias) + "d", alcista ? "Arriba" : "Abajo", usaTend ? "se usa" : "solo informa", alcista ? color.lime : color.red)
-    fila(7, "BTC vs promedio " + str.tostring(tendDias) + "d", btcAlc ? "Arriba" : "Abajo", usaTendB ? "se usa" : "solo informa", btcAlc ? color.lime : color.red)
-    fila(8, "Señal", senal ? "Positiva" : "Negativa", "", senal ? color.lime : color.red)
+def binance(ruta, params=None):
+    # api.binance.com rechaza servidores de EE.UU. (por ejemplo Streamlit Cloud): se pasa al espejo público y se lo recuerda
+    try:
+        return pedir(BINANCE[0] + ruta, params, 3)
+    except Exception:
+        r = pedir(BINANCE[1] + ruta, params, 3)
+        BINANCE.reverse()
+        return r
 
+
+def hoy_utc():
+    return pd.Timestamp.now(tz="UTC").tz_localize(None).normalize()
+
+
+def velas_binance(base):
+    """Velas diarias de BASE/USDT desde INICIO_DATOS. La última fila es el día en curso."""
+    ini, filas = int(INICIO_DATOS.timestamp() * 1000), []
+    while True:
+        r = binance("/api/v3/klines", {"symbol": f"{base}USDT", "interval": "1d", "startTime": ini, "limit": 1000})
+        filas += r
+        if len(r) < 1000:
+            break
+        ini = r[-1][0] + 86_400_000
+    if not filas:
+        raise ValueError("Binance no devolvió velas")
+    d = pd.DataFrame([x[:5] for x in filas], columns=["t", "open", "high", "low", "close"]).astype(float)
+    d.index = pd.to_datetime(d.pop("t"), unit="ms")
+    return d[~d.index.duplicated()].sort_index()
+
+
+def cierres_coinbase(producto, desde):
+    """Cierres diarios de Coinbase (máximo 300 velas por pedido)."""
+    filas, a, fin = [], pd.Timestamp(desde), hoy_utc()
+    while a <= fin:
+        z = min(a + pd.Timedelta(days=298), fin)
+        filas += pedir(f"{COINBASE}/products/{producto}/candles",
+                       {"granularity": 86400, "start": a.isoformat() + "Z", "end": z.isoformat() + "Z"})
+        a = z + pd.Timedelta(days=1)
+    s = pd.Series({pd.Timestamp(x[0], unit="s"): float(x[4]) for x in filas}, dtype=float)
+    return s.sort_index()
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def universo():
+    """Pares spot contra USDT en Binance, sin acciones tokenizadas, estables ni commodities."""
+    info = binance("/api/v3/exchangeInfo", {"permissions": "SPOT"})["symbols"]
+    bases = [x["baseAsset"] for x in info if x["quoteAsset"] == "USDT" and x["status"] == "TRADING"]
+    try:
+        prod = pedir("https://www.binance.com/bapi/asset/v2/public/asset-service/product/get-products?includeEtf=true")
+        tags = {x["b"]: (x.get("tags") or []) for x in prod["data"] if x.get("q") == "USDT"}
+    except Exception:
+        tags = {}
+    vol = {x["symbol"]: float(x["quoteVolume"]) for x in binance("/api/v3/ticker/24hr")}
+    filas, fuera = [], 0
+    for b in bases:
+        t = tags.get(b)
+        accion = b.endswith("B") and b not in CRIPTO_CON_B if t is None else False
+        if b in ESTABLES or accion or (t and EXCLUIR_TAGS & set(t)):
+            fuera += 1
+            continue
+        sector = next((NOMBRE_SECTOR[k] for k in (t or []) if k in NOMBRE_SECTOR), "OTROS")
+        filas.append({"base": b, "sector": "LÍDERES" if b in ("BTC", "ETH") else sector, "vol": vol.get(b + "USDT", 0.0)})
+    u = pd.DataFrame(filas).sort_values("vol", ascending=False).reset_index(drop=True)
+    return u, fuera, bool(tags)
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def productos_coinbase():
+    return {x["base_currency"] for x in pedir(f"{COINBASE}/products")
+            if x["quote_currency"] == "USD" and x["status"] == "online"}
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def datos_btc():
+    """Todo lo común a todas las monedas: BTC en los dos exchanges y USDT en dólares."""
+    return velas_binance("BTC"), cierres_coinbase("BTC-USD", INICIO_DATOS), cierres_coinbase("USDT-USD", "2021-05-01")
+
+
+def bajar_moneda(base, en_coinbase, historial_propio):
+    """Descarga una moneda. No usa nada de Streamlit: corre en hilos."""
+    try:
+        v = velas_binance(base)
+        cb = None
+        if en_coinbase:
+            corto = hoy_utc() - pd.Timedelta(days=290)
+            desde = max(v.index[0], pd.Timestamp("2021-05-01")) if historial_propio else max(v.index[0], corto)
+            try:
+                cb = cierres_coinbase(f"{base}-USD", desde)
+            except Exception:
+                cb = None      # sin prima propia, pero la moneda igual se analiza
+        return base, {"velas": v, "cb": cb, "cb_largo": historial_propio}, "OK"
+    except Exception as e:
+        return base, None, f"{type(e).__name__}: {e}"
+
+
+# ─────────────────────────────────────────────
+# CÁLCULO
+# ─────────────────────────────────────────────
+def cerradas(df):
+    """Solo velas terminadas: el día en curso no se usa para la señal."""
+    return df[df.index < hoy_utc()]
+
+
+def prima(cb, bn, usdt):
+    """Cuánto más caro (+) o más barato (-) está en Coinbase, en %, corregido por el valor de USDT."""
+    return (cb / (bn * usdt) - 1) * 100
+
+
+def senales_btc(btc, cb_btc, usdt, dias_prima, dias_tend):
+    c = cerradas(btc)["close"]
+    p = prima(cb_btc.reindex(c.index), c, usdt.reindex(c.index))
+    return pd.DataFrame({"prima": p, "prima_m": p.rolling(dias_prima).mean(), "close": c, "media": c.rolling(dias_tend).mean()})
+
+
+def calcular_senal(cfg, velas, cb, sb, usdt, dias_prima, dias_tend):
+    """Devuelve (señal diaria, prima propia promediada, promedio de tendencia propio, aviso)."""
+    usa_pb, usa_pp, usa_tb, usa_tp = CONFIGS[cfg]
+    c = cerradas(velas)["close"]
+    b = sb.reindex(c.index)
+    media = c.rolling(dias_tend).mean()
+    pm, aviso = pd.Series(np.nan, c.index), "OK"
+    if cb is not None and len(cb):
+        p = prima(cb.reindex(c.index), c, usdt.reindex(c.index))
+        if p.abs().median() > 5:      # mismo código, distinta moneda en cada exchange
+            aviso = "El código coincide pero no parece la misma moneda en Coinbase"
+        else:
+            pm = p.rolling(dias_prima).mean()
+    ok = pd.Series(True, c.index)
+    s = pd.Series(True, c.index)
+    if usa_pb: s &= b["prima_m"] > 0;        ok &= b["prima_m"].notna()
+    if usa_tb: s &= b["close"] > b["media"]; ok &= b["media"].notna()
+    if usa_pp: s &= pm > 0;                  ok &= pm.notna()
+    if usa_tp: s &= c > media;               ok &= media.notna()
+    if usa_pp and not ok.any() and aviso == "OK":
+        aviso = "Sin par en dólares en Coinbase: no se puede calcular su prima"
+    if usa_tp and media.notna().sum() == 0:
+        aviso = f"Historial insuficiente: {len(c)} velas (se necesitan {dias_tend})"
+    return (s & ok), ok, pm, media, aviso
+
+
+def backtest(velas, senal, ok, desde, hasta):
+    """Señal al cierre del día i, operación en la apertura del día i+1. Todo el capital, sin apalancar."""
+    d = velas
+    if d.index[-1] < hoy_utc():      # todavía no existe la vela de hoy
+        u = d["close"].iloc[-1]
+        d = pd.concat([d, pd.DataFrame({"open": u, "high": u, "low": u, "close": u}, index=[hoy_utc()])])
+    o, c, idx = d["open"].values, d["close"].values, d.index
+    n = len(d)
+    rango = (idx >= pd.Timestamp(desde)) & ((idx < pd.Timestamp(hasta)) if hasta else True)
+    s = senal.reindex(idx).fillna(False).values.astype(bool) & rango
+    valido = ok.reindex(idx).fillna(False).values.astype(bool) & rango
+    if not valido[:n - 1].any():
+        return None
+    i0 = int(np.argmax(valido))
+    ult = n - 1 if hasta is None else int(np.max(np.where(rango)[0]))
+    cap, ent, k_ent, curva, ops = 1.0, None, None, [1.0], []
+    o, c, s = o.tolist(), c.tolist(), s.tolist()      # listas: el bucle es mucho más rápido
+    for i in range(i0, n - 1):
+        if ent is None and s[i]:
+            ent, k_ent = o[i + 1], i + 1
+            cap *= 1 - COMISION
+        elif ent is not None and not s[i]:
+            cap *= o[i + 1] / ent * (1 - COMISION)
+            ops.append((idx[k_ent], idx[i + 1], o[i + 1] / ent * (1 - COMISION) ** 2 - 1))
+            ent = None
+        if i + 1 <= ult + 1:
+            curva.append(cap if ent is None else cap * c[i + 1] / ent)
+        if i > ult:
+            break
+    curva = np.array(curva)
+    c = d["close"].values
+    mant = c[i0:ult + 1] / c[i0]
+    return {
+        "resultado": (curva[-1] - 1) * 100, "caida": (curva / np.maximum.accumulate(curva) - 1).min() * 100,
+        "mantener": (mant[-1] - 1) * 100, "caida_mant": (mant / np.maximum.accumulate(mant) - 1).min() * 100,
+        "ops": len(ops), "ganadas": sum(r > 0 for *_, r in ops), "dias": ult - i0,
+        "dentro": ent is not None, "entrada": idx[k_ent] if ent is not None else None,
+        "pnl": (c[-1] / ent - 1) * 100 if ent is not None else None,
+        "ultima_salida": ops[-1][1] if ops else None,
+    }
+
+
+def analizar(datos, uni, cfg, periodo, dias_prima, dias_tend, btc, cb_btc, usdt):
+    sb = senales_btc(btc, cb_btc, usdt, dias_prima, dias_tend)
+    desde, hasta = PERIODOS[periodo]
+    info = uni.set_index("base")
+    filas = []
+    for base, (d, motivo) in datos.items():
+        f = {"Activo": base, "Sector": info["sector"].get(base, "OTROS"), "Vol 24h (M USDT)": info["vol"].get(base, np.nan) / 1e6}
+        if d is None:
+            filas.append({**f, "Estado": "SIN CÁLCULO", "Motivo": motivo})
+            continue
+        s, ok, pm, media, aviso = calcular_senal(cfg, d["velas"], d["cb"], sb, usdt, dias_prima, dias_tend)
+        c = cerradas(d["velas"])["close"]
+        if len(c) < 2 or not ok.any():
+            filas.append({**f, "Estado": "SIN CÁLCULO", "Motivo": aviso if aviso != "OK" else "Historial insuficiente"})
+            continue
+        hoy, ayer = bool(s.iloc[-1]), bool(s.iloc[-2])
+        estado = ("COMPRA NUEVA" if not ayer else "DENTRO") if hoy else ("SALIDA NUEVA" if ayer else "AFUERA")
+        actual = backtest(d["velas"], s, ok, "2021-06-01", None)      # estado de hoy, sin depender del período elegido
+        r = backtest(d["velas"], s, ok, desde, hasta)
+        f.update({
+            "Estado": estado, "Precio": d["velas"]["close"].iloc[-1],
+            "Entrada": actual["entrada"] if actual and hoy else None, "PnL actual %": actual["pnl"] if actual and hoy else np.nan,
+            "Última salida": actual["ultima_salida"] if actual and not hoy else None,
+            "Prima moneda %": pm.iloc[-1],
+            "vs media %": (c.iloc[-1] / media.iloc[-1] - 1) * 100 if media.notna().iloc[-1] else np.nan,
+        })
+        if r:
+            f.update({"Estrategia %": r["resultado"], "Mantener %": r["mantener"], "Peor caída %": r["caida"],
+                      "Caída mantener %": r["caida_mant"], "Operaciones": r["ops"],
+                      "Ganadas %": r["ganadas"] / r["ops"] * 100 if r["ops"] else np.nan, "Días probados": r["dias"]})
+        else:
+            aviso = "Sin datos en el período elegido"
+        f["Motivo"] = "Poco historial: menos de 1 año" if aviso == "OK" and r and r["dias"] < 365 else aviso
+        filas.append(f)
+    cols = ["Activo", "Sector", "Estado", "Entrada", "PnL actual %", "Última salida", "Precio", "Prima moneda %", "vs media %",
+            "Estrategia %", "Mantener %", "Peor caída %", "Caída mantener %", "Operaciones", "Ganadas %", "Días probados",
+            "Vol 24h (M USDT)", "Motivo"]
+    return pd.DataFrame(filas).reindex(columns=cols), sb
+
+
+# ─────────────────────────────────────────────
+# INTERFAZ
+# ─────────────────────────────────────────────
+CSS = """<style>
+h1 { color:#E65100; font-weight:800; border-bottom:3px solid #E65100; }
+.stProgress > div > div > div > div { background-color:#E65100; }
+.caja { background:#FFF3E0; padding:12px 15px; border-radius:8px; border-left:5px solid #E64A19; margin-bottom:10px; color:#1C1E21; }
+.caja b { color:#BF360C; }
+</style>"""
+VERDE, ROJO, AMARILLO = "background-color:#C8E6C9;color:#1B5E20;font-weight:bold", "background-color:#FFCDD2;color:#B71C1C;font-weight:bold", "background-color:#FFF9C4;color:#827717;font-weight:bold"
+
+
+def color_estado(v):
+    return {"COMPRA NUEVA": VERDE, "DENTRO": VERDE, "SALIDA NUEVA": AMARILLO, "AFUERA": ROJO}.get(v, "")
+
+
+def color_num(v):
+    return "" if pd.isna(v) else ("color:#1B5E20" if v > 0 else "color:#B71C1C")
+
+
+def descargar(bases, historial_propio, en_cb):
+    """Baja las monedas que falten y las acumula en memoria."""
+    mem = st.session_state["datos"]
+    falta = []
+    for b in bases:
+        d = mem.get(b, (None, ""))[0]
+        if d is None or (historial_propio and b in en_cb and not d["cb_largo"]):
+            falta.append(b)
+    if not falta:
+        return 0
+    barra = st.progress(0.0, text="Descargando...")
+    with ThreadPoolExecutor(5) as ex:
+        tareas = ex.map(lambda b: bajar_moneda(b, b in en_cb, historial_propio), falta)
+        for i, (b, d, motivo) in enumerate(tareas):
+            mem[b] = (d, motivo)
+            barra.progress((i + 1) / len(falta), text=f"{i + 1} de {len(falta)}: {b}")
+    barra.empty()
+    st.session_state["hora"] = pd.Timestamp.now(tz="UTC")
+    return len(falta)
+
+
+def main():
+    st.set_page_config(layout="wide", page_title="SLY | PRIMA DE COINBASE - BINANCE")
+    st.markdown(CSS, unsafe_allow_html=True)
+    st.session_state.setdefault("datos", {})
+    st.title("SLY | PRIMA DE COINBASE - UNIVERSO BINANCE")
+
+    try:
+        with st.spinner("Leyendo Binance y Coinbase..."):
+            uni, fuera, con_tags = universo()
+            en_cb = productos_coinbase()
+            btc, cb_btc, usdt = datos_btc()
+    except Exception as e:
+        st.error(f"No pude leer los datos generales: {type(e).__name__}: {e}")
+        st.stop()
+
+    with st.sidebar:
+        st.header("Configuración")
+        cfg = st.selectbox("Estrategia", list(CONFIGS), index=0)
+        periodo = st.selectbox("Período a probar", list(PERIODOS), index=0)
+        with st.expander("Ajustes"):
+            dias_prima = st.number_input("Días de promedio de la prima", 1, 100, 10)
+            dias_tend = st.number_input("Días del promedio de tendencia", 20, 400, 200)
+            vol_min = st.number_input("Volumen mínimo en 24 h (millones de USDT)", 0.0, 1000.0, 0.0, 0.5)
+        lista = uni[uni["vol"] >= vol_min * 1e6]["base"].tolist()
+        st.caption(f"{len(lista)} criptomonedas, de mayor a menor volumen. Quedaron afuera {fuera} pares: acciones tokenizadas, estables y commodities.")
+        if not con_tags:
+            st.warning("Binance no devolvió las etiquetas: el filtro de acciones se hizo por nombre y puede fallar en alguna.")
+
+        st.header("Lotes")
+        tam = st.number_input("Tamaño de lote", 10, 100, 50, 10)
+        lotes = [lista[i:i + tam] for i in range(0, len(lista), tam)] or [[]]
+        mem = st.session_state["datos"]
+
+        def nombre_lote(i):
+            hechas = sum(b in mem for b in lotes[i])
+            return f"Lote {i + 1}: {lotes[i][0] if lotes[i] else '-'} ... ({hechas}/{len(lotes[i])})"
+        k = st.selectbox("Lote", range(len(lotes)), format_func=nombre_lote)
+        propia = CONFIGS[cfg][1]
+        uno = st.button("ANALIZAR LOTE Y ACUMULAR", type="primary", use_container_width=True)
+        todos = st.button("Analizar todos los lotes", use_container_width=True)
+        st.caption("Todos los lotes juntos tardan unos 2 a 4 minutos.")
+        if st.button("Vaciar resultados y volver a bajar", use_container_width=True):
+            st.session_state["datos"] = {}
+            datos_btc.clear()
+            universo.clear()
+            st.rerun()
+
+    if uno or todos:
+        descargar(lista if todos else lotes[k], propia, en_cb)
+        st.rerun()
+
+    # Se recalcula solo si cambian los datos o la configuración, no con cada filtro de la tabla
+    clave = (cfg, periodo, dias_prima, dias_tend, len(st.session_state["datos"]), str(st.session_state.get("hora")), str(hoy_utc()), btc["close"].iloc[-1])
+    if st.session_state.get("clave") != clave:
+        with st.spinner("Calculando..."):
+            st.session_state["tabla"] = analizar(st.session_state["datos"], uni, cfg, periodo, dias_prima, dias_tend, btc, cb_btc, usdt)
+        st.session_state["clave"] = clave
+    tabla, sb = st.session_state["tabla"]
+    u = sb.iloc[-1]
+
+    # ---- Estado general: es común a todas las monedas
+    a, b, c, d = st.columns(4)
+    a.metric("BTC (último cierre)", f"{u['close']:,.0f}")
+    b.metric(f"Prima de BTC ({dias_prima} días)", f"{u['prima_m']:+.4f}%", "positiva" if u["prima_m"] > 0 else "- negativa")
+    c.metric(f"BTC vs promedio {dias_tend} días", f"{(u['close'] / u['media'] - 1) * 100:+.1f}%", "arriba" if u["close"] > u["media"] else "- abajo")
+    general = u["prima_m"] > 0 and u["close"] > u["media"]
+    d.metric("Prima de BTC + tendencia de BTC", "POSITIVA" if general else "NEGATIVA")
+    st.caption(f"Señal con velas cerradas hasta el {sb.index[-1]:%d/%m/%Y} (00:00 UTC). Se recalcula una vez por día.")
+    if not (CONFIGS[cfg][1] or CONFIGS[cfg][3]):
+        st.info("Esta estrategia depende solo de BTC: la señal cambia el mismo día en todas las monedas. Lo que distingue a cada una es cómo le fue, su caída, su volumen y su propia prima.")
+
+    if tabla.empty:
+        st.markdown('<div class="caja"><b>Para empezar:</b> elegí un lote en la barra izquierda y tocá ANALIZAR LOTE Y ACUMULAR. Los resultados de cada lote se van sumando.</div>', unsafe_allow_html=True)
+        st.stop()
+
+    # ---- Resumen de lo acumulado
+    ok = tabla[tabla["Estrategia %"].notna()]
+    st.subheader(f"Resumen: {len(tabla)} de {len(lista)} monedas analizadas")
+    if len(ok):
+        x = st.columns(5)
+        x[0].metric("Moneda del medio: estrategia", f"{ok['Estrategia %'].median():+.0f}%")
+        x[1].metric("Moneda del medio: mantener", f"{ok['Mantener %'].median():+.0f}%")
+        x[2].metric("Terminaron en ganancia", f"{(ok['Estrategia %'] > 0).sum()} de {len(ok)}")
+        x[3].metric("Le ganaron a mantener", f"{(ok['Estrategia %'] > ok['Mantener %']).sum()} de {len(ok)}")
+        x[4].metric("Peor caída del medio", f"{ok['Peor caída %'].median():.0f}%")
+
+    activas = tabla[tabla["Estado"].isin(["COMPRA NUEVA", "DENTRO"])]
+    if len(activas):
+        st.subheader(f"Con señal activa: {len(activas)}")
+        cols = st.columns(3)
+        for i, (sec, g) in enumerate(activas.groupby("Sector")["Activo"]):
+            cols[i % 3].markdown(f'<div class="caja"><b>{sec}: {len(g)}</b><br><small>{", ".join(g)}</small></div>', unsafe_allow_html=True)
+    else:
+        st.warning("Hoy no hay ninguna moneda con señal activa en lo analizado.")
+
+    # ---- Matriz
+    st.subheader("Matriz de señales")
+    f1, f2, f3 = st.columns([2, 2, 1])
+    est = f1.multiselect("Estado", sorted(tabla["Estado"].unique()))
+    sec = f2.multiselect("Sector", sorted(tabla["Sector"].unique()))
+    un_anio = f3.checkbox("Solo con 1 año o más de historial", value=False)
+    v = tabla
+    if est: v = v[v["Estado"].isin(est)]
+    if sec: v = v[v["Sector"].isin(sec)]
+    if un_anio: v = v[v["Días probados"] >= 365]
+    orden = {"COMPRA NUEVA": 0, "DENTRO": 1, "SALIDA NUEVA": 2, "AFUERA": 3, "SIN CÁLCULO": 4}
+    v = v.assign(_o=v["Estado"].map(orden)).sort_values(["_o", "Vol 24h (M USDT)"], ascending=[True, False]).drop(columns="_o").reset_index(drop=True)
+    pct = ["PnL actual %", "vs media %", "Estrategia %", "Mantener %", "Peor caída %", "Caída mantener %", "Ganadas %"]
+    estilo = (v.style.map(color_estado, subset=["Estado"])
+              .map(color_num, subset=["PnL actual %", "Prima moneda %", "vs media %", "Estrategia %", "Mantener %"])
+              .format({**{p: "{:.1f}" for p in pct}, "Prima moneda %": "{:+.3f}", "Vol 24h (M USDT)": "{:,.1f}", "Precio": "{:.6g}",
+                       "Operaciones": "{:.0f}", "Días probados": "{:.0f}", "Entrada": "{:%d/%m/%Y}", "Última salida": "{:%d/%m/%Y}"}, na_rep="-"))
+    st.dataframe(estilo, use_container_width=True, height=600, hide_index=True)
+    st.download_button("Descargar CSV", v.to_csv(index=False, sep=";", decimal=",").encode("utf-8-sig"), "prima_binance.csv", "text/csv")
+    if st.session_state.get("hora") is not None:
+        st.caption(f"Última descarga: {st.session_state['hora']:%d/%m/%Y %H:%M} UTC. Los precios no se actualizan solos.")
+    st.caption("Simulación sin apalancar, con 0,1% de comisión por compra y por venta. Solo incluye monedas que hoy siguen cotizando, y eso mejora los resultados. No es recomendación de inversión.")
+
+
+if __name__ == "__main__":
+    main()
