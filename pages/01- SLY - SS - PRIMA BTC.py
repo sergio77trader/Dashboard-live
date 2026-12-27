@@ -298,11 +298,19 @@ def backtest(velas, senal, ok, desde, hasta):
         ult_op = (idx[k_ent], None, ent, c[-1] / ent * (1 - COMISION) - 1)
     else:
         ult_op = ops[-1] if ops else None
+    # Lo más abajo que llegó el precio respecto de la compra (mínimos diarios), antes de salir
+    ult_caida = np.nan
+    if ult_op:
+        sale = ult_op[1]
+        minimo = d["low"][(idx >= ult_op[0]) & ((idx < sale) if sale is not None else True)].min()
+        if sale is not None:
+            minimo = min(minimo, d["open"].loc[sale])      # la salida se hace en la apertura de ese día
+        ult_caida = (minimo / ult_op[2] - 1) * 100
     return {
         "resultado": (curva[-1] - 1) * 100, "caida": (curva / np.maximum.accumulate(curva) - 1).min() * 100,
         "mantener": (mant[-1] - 1) * 100, "caida_mant": (mant / np.maximum.accumulate(mant) - 1).min() * 100,
         "ops": len(ops), "ganadas": sum(r > 0 for *_, r in ops), "dias": ult - i0,
-        "ultima": ult_op,
+        "ultima": ult_op, "ultima_caida": ult_caida,
     }
 
 
@@ -331,6 +339,7 @@ def analizar(datos, uni, cfg, periodo, dias_prima, dias_tend, btc, cb_btc, usdt)
             "Estado": estado, "Precio": d["velas"]["close"].iloc[-1],
             "Última compra": op[0] if op else None, "Última salida": op[1] if op else None,
             "Última operación %": op[3] * 100 if op else np.nan,
+            "Máx. caída en la operación %": actual["ultima_caida"] if op else np.nan,
             "Desde esa compra a hoy %": (d["velas"]["close"].iloc[-1] / op[2] - 1) * 100 if op else np.nan,
             "Prima moneda %": pm.iloc[-1],
             "vs media %": (c.iloc[-1] / media.iloc[-1] - 1) * 100 if media.notna().iloc[-1] else np.nan,
@@ -343,7 +352,7 @@ def analizar(datos, uni, cfg, periodo, dias_prima, dias_tend, btc, cb_btc, usdt)
             aviso = "Sin datos en el período elegido"
         f["Motivo"] = "Poco historial: menos de 1 año" if aviso == "OK" and r and r["dias"] < 365 else aviso
         filas.append(f)
-    cols = ["Activo", "Cap. mercado (M USD)", "Sector", "Estado", "Última compra", "Última salida", "Última operación %", "Desde esa compra a hoy %", "Precio", "Prima moneda %", "vs media %",
+    cols = ["Activo", "Cap. mercado (M USD)", "Sector", "Estado", "Última compra", "Última salida", "Última operación %", "Máx. caída en la operación %", "Desde esa compra a hoy %", "Precio", "Prima moneda %", "vs media %",
             "Estrategia %", "Mantener %", "Peor caída %", "Caída mantener %", "Operaciones", "Ganadas %", "Días probados",
             "Vol 24h (M USDT)", "Motivo"]
     return pd.DataFrame(filas).reindex(columns=cols), sb
@@ -520,7 +529,7 @@ def main():
         st.rerun()
 
     # Se recalcula solo si cambian los datos o la configuración, no con cada filtro de la tabla
-    clave = ("v3", cfg, periodo, dias_prima, dias_tend, len(st.session_state["datos"]), str(st.session_state.get("hora")), str(hoy_utc()), btc["close"].iloc[-1])
+    clave = ("v4", cfg, periodo, dias_prima, dias_tend, len(st.session_state["datos"]), str(st.session_state.get("hora")), str(hoy_utc()), btc["close"].iloc[-1])
     if st.session_state.get("clave") != clave:
         with st.spinner("Calculando..."):
             st.session_state["tabla"] = analizar(st.session_state["datos"], uni, cfg, periodo, dias_prima, dias_tend, btc, cb_btc, usdt)
@@ -558,11 +567,14 @@ def main():
     if len(con_op):
         ult, sin_salir = con_op["Última operación %"], con_op["Desde esa compra a hoy %"]
         st.markdown("**Última señal de compra de cada moneda**")
-        y = st.columns(3)
+        y = st.columns(4)
         y[0].metric("Ganaron en la última operación", f"{(ult > 0).sum()} de {len(ult)}")
         y[1].metric("Última operación: moneda del medio", f"{ult.median():+.1f}%")
         y[2].metric("Sin salir, desde esa compra a hoy", f"{sin_salir.median():+.1f}%")
-        st.caption("Última operación: lo ganado o perdido entre la compra y la salida, con comisiones. Si sigue abierta, hasta ahora. No depende del período elegido.")
+        baja = con_op["Máx. caída en la operación %"]
+        y[3].metric("Cayeron 20% o más antes de salir", f"{(baja <= -20).sum()} de {len(baja)}")
+        st.caption("Última operación: lo ganado o perdido entre la compra y la salida, con comisiones. Si sigue abierta, hasta ahora. No depende del período elegido. "
+                   "Máxima caída: lo más abajo que llegó el precio respecto de la compra, antes de salir. Con 5x, una caída cercana al 20% liquida la posición.")
 
     activas = tabla[tabla["Estado"].isin(["COMPRA NUEVA", "DENTRO"])]
     if len(activas):
@@ -584,9 +596,9 @@ def main():
     if sec: v = v[v["Sector"].isin(sec)]
     if un_anio: v = v[v["Días probados"] >= 365]
     v = v.sort_values(["Cap. mercado (M USD)", "Vol 24h (M USDT)"] if por_cap else ["Vol 24h (M USDT)"], ascending=False).reset_index(drop=True)
-    pct = ["Última operación %", "Desde esa compra a hoy %", "vs media %", "Estrategia %", "Mantener %", "Peor caída %", "Caída mantener %", "Ganadas %"]
+    pct = ["Última operación %", "Máx. caída en la operación %", "Desde esa compra a hoy %", "vs media %", "Estrategia %", "Mantener %", "Peor caída %", "Caída mantener %", "Ganadas %"]
     estilo = (v.style.map(color_estado, subset=["Estado"])
-              .map(color_num, subset=["Última operación %", "Desde esa compra a hoy %", "Prima moneda %", "vs media %", "Estrategia %", "Mantener %"])
+              .map(color_num, subset=["Última operación %", "Máx. caída en la operación %", "Desde esa compra a hoy %", "Prima moneda %", "vs media %", "Estrategia %", "Mantener %"])
               .format({**{p: "{:.1f}" for p in pct}, "Prima moneda %": "{:+.3f}", "Vol 24h (M USDT)": "{:,.1f}", "Cap. mercado (M USD)": "{:,.0f}", "Precio": "{:.6g}",
                        "Operaciones": "{:.0f}", "Días probados": "{:.0f}", "Última compra": "{:%d/%m/%Y}", "Última salida": "{:%d/%m/%Y}"}, na_rep="-"))
     st.download_button("Descargar Excel", a_excel(v), "prima_binance.xlsx",
