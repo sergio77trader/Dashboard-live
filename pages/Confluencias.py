@@ -1,115 +1,149 @@
-# SLY - Confluencia Binance: estructura + MACD PRO + RSI PRO en 1S, 1D, 4h, 1h y 30m
-# Usa solo velas cerradas, para que la lectura no cambie mientras la vela se forma.
 import io
-import math
-import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
+import ccxt
 import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
 
-st.set_page_config(page_title="SLY Confluencia Binance", page_icon="🧭", layout="wide")
+# ─────────────────────────────────────────────
+# CONFIGURACIÓN
+# ─────────────────────────────────────────────
+st.set_page_config(layout="wide", page_title="SLY | CONFLUENCIA CRIPTO")
 
-NAN = float("nan")
+st.markdown("""
+<style>
+    .stApp { background-color: #FFFFFF; color: #1C1E21; }
+    .stDataFrame { font-size: 11px; font-family: 'Roboto Mono', monospace; }
+    h1 { color: #0D47A1; font-weight: 800; border-bottom: 3px solid #0D47A1; }
+    .caja { padding: 15px; border-radius: 8px; margin-bottom: 10px; box-shadow: 2px 2px 5px rgba(0,0,0,0.05); color: #1C1E21; }
+    .alcista { background-color: #E8F5E9; border-left: 5px solid #2E7D32; }
+    .bajista { background-color: #FFEBEE; border-left: 5px solid #C62828; }
+    .titulo { font-weight: bold; font-size: 1.1em; }
+</style>
+""", unsafe_allow_html=True)
+
+if "conf_resultados" not in st.session_state:
+    st.session_state["conf_resultados"] = {}
+
 HORA = 3_600_000
-# nombre: (intervalo de Binance, duración en ms, velas de confirmación del giro)
-TFS = {
-    "1S": ("1w", 168 * HORA, 3),
-    "1D": ("1d", 24 * HORA, 5),
-    "4h": ("4h", 4 * HORA, 5),
-    "1h": ("1h", HORA, 5),
-    "30m": ("30m", HORA // 2, 5),
+DURACION = {"30m": HORA // 2, "1h": HORA, "4h": 4 * HORA, "1d": 24 * HORA, "1w": 168 * HORA}
+TF_OPTIONS = {"30 MIN": "30m", "1 HS": "1h", "4 HS": "4h", "1 DIA": "1d", "1 SEMANA": "1w"}
+LUNES = 96 * HORA  # las semanas empiezan el lunes, igual que en TradingView
+VELAS = 1500
+NAN = float("nan")
+
+CRYPTO_SECTORS = {
+    "LEADER": ["BTC", "ETH"],
+    "LAYER 1": ["SOL", "ADA", "DOT", "AVAX", "NEAR", "ALGO", "XRP", "TRX", "SUI", "APT", "TON", "LTC", "BCH", "ATOM"],
+    "DEFI/L2": ["ARB", "OP", "LINK", "UNI", "AAVE", "LDO", "POL", "ENA", "INJ", "ONDO"],
+    "AI/DEPIN": ["RENDER", "FET", "FIL", "THETA", "TAO", "WLD"],
+    "MEMES": ["DOGE", "SHIB", "PEPE", "BONK", "FLOKI", "WIF", "TRUMP", "PENGU", "PUMP"],
+    "EXCHANGE": ["BNB", "KCS", "OKB"],
+    "PRIVACIDAD": ["ZEC", "XMR", "DASH"],
 }
-LUNES = 96 * HORA  # las velas semanales de Binance abren el lunes
-VELAS = 499
-FUENTES = {
-    "Futuros": ("https://fapi.binance.com", "/fapi/v1", 2400),
-    "Spot": ("https://data-api.binance.vision", "/api/v3", 6000),
-}
-ESTABLES = {"USDC", "FDUSD", "TUSD", "USDP", "DAI", "BUSD", "EUR", "EURI", "AEUR", "USD1", "USDE",
-            "BFUSD", "XUSD", "RLUSD", "USDD", "UST", "USTC", "GBP", "TRY", "BRL", "U"}
+EXCLUIR = {"USDC", "DAI", "PAX", "USDP", "TUSD", "FDUSD", "USDE", "USD1", "USDD", "PYUSD", "EUR", "EURI", "RLUSD", "USDT"}
 
 
-# ───────────────────────── Descarga ─────────────────────────
+def sector(base):
+    return next((s for s, lista in CRYPTO_SECTORS.items() if base in lista), "ALTCOINS / OTROS")
+
+
+# ─────────────────────────────────────────────
+# DATOS: Binance (futuros y spot); KuCoin queda de respaldo si Binance bloquea el servidor
+# ─────────────────────────────────────────────
+BINANCE = {"Binance futuros": "https://fapi.binance.com/fapi/v1", "Binance spot": "https://data-api.binance.vision/api/v3"}
+TOPE = {"Binance futuros": 1000, "Binance spot": 1000, "KuCoin": VELAS}
+
+
 @st.cache_resource
-def memoria():
-    return {"velas": {}, "calc": {}, "peso": {}, "llave": threading.Lock(), "http": requests.Session()}
+def get_exchange():
+    return ccxt.kucoin({"enableRateLimit": True})
 
 
-M = memoria()
+@st.cache_resource
+def get_http():
+    return requests.Session()
+
+
+class SinDatos(Exception):
+    pass
 
 
 def pedir(fuente, ruta, **par):
-    base, pre, limite = FUENTES[fuente]
     error = "sin respuesta"
-    for _ in range(4):
-        minuto = int(time.time() // 60)
-        with M["llave"]:
-            m, usado = M["peso"].get(fuente, (minuto, 0))
-        if m == minuto and usado > limite * 0.75:
-            time.sleep(61 - time.time() % 60)  # espera al minuto siguiente para no pasar el límite
+    for _ in range(3):
         try:
-            r = M["http"].get(base + pre + ruta, params=par, timeout=20)
+            r = get_http().get(BINANCE[fuente] + ruta, params=par, timeout=20)
         except requests.RequestException as e:
             error = type(e).__name__
             time.sleep(1)
             continue
-        peso = r.headers.get("x-mbx-used-weight-1m")
-        if peso:
-            with M["llave"]:
-                M["peso"][fuente] = (int(time.time() // 60), int(peso))
         if r.status_code == 200:
+            if int(r.headers.get("x-mbx-used-weight-1m", 0)) > 1900:
+                time.sleep(61 - time.time() % 60)  # respeta el límite de consultas por minuto
             return r.json()
         error = f"HTTP {r.status_code}"
         if r.status_code in (403, 451):
             break  # bloqueo por ubicación: insistir no sirve
-        if r.status_code in (418, 429):
-            time.sleep(min(int(r.headers.get("Retry-After", 30)), 60))
-        else:
-            time.sleep(1)
-    raise RuntimeError(error)
+        time.sleep(min(int(r.headers.get("Retry-After", 20)), 60) if r.status_code in (418, 429) else 1)
+    raise SinDatos(error)
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def universo(fuente):
-    datos = pedir(fuente, "/exchangeInfo")["symbols"]
-    sal = {}
-    for s in datos:
-        if s["quoteAsset"] != "USDT" or s["status"] != "TRADING" or s["baseAsset"] in ESTABLES:
+def fetch_symbols():
+    """Devuelve [(par, fuente)] de mayor a menor volumen y los avisos de conexión."""
+    sal, avisos = {}, []
+    for fuente in BINANCE:
+        try:
+            info = pedir(fuente, "/exchangeInfo")["symbols"]
+            vol = {x["symbol"]: float(x["quoteVolume"]) for x in pedir(fuente, "/ticker/24hr")}
+        except SinDatos as e:
+            avisos.append(f"{fuente}: {e}")
             continue
-        if fuente == "Futuros":
-            if s.get("contractType") != "PERPETUAL" or s.get("underlyingType", "COIN") != "COIN":
+        for m in info:
+            base = m["baseAsset"]
+            if m["quoteAsset"] != "USDT" or m["status"] != "TRADING" or base in EXCLUIR:
                 continue
-        elif not s.get("isSpotTradingAllowed", True):
-            continue
-        sal[s["symbol"]] = s["baseAsset"]
-    return sal
+            if fuente == "Binance futuros" and (m["contractType"] != "PERPETUAL" or m.get("underlyingType", "COIN") != "COIN"):
+                continue
+            if base not in sal and "1000" + base not in sal:
+                sal[base] = (vol.get(m["symbol"], 0), fuente)
+    if not sal:
+        ex = get_exchange()
+        tk = ex.fetch_tickers()
+        for s, m in ex.load_markets(True).items():
+            if m.get("spot") and m.get("active") and m["quote"] == "USDT" and m["base"] not in EXCLUIR \
+                    and not m["base"].endswith(("3L", "3S")):
+                sal[m["base"]] = (tk.get(s, {}).get("quoteVolume") or 0, "KuCoin")
+    return [(b + "/USDT", f) for b, (_, f) in sorted(sal.items(), key=lambda x: -x[1][0])], avisos
 
 
-@st.cache_data(ttl=60, show_spinner=False)
-def cotizaciones(fuente, _momento):
-    return {
-        x["symbol"]: (float(x["lastPrice"]), float(x["priceChangePercent"]), float(x["quoteVolume"]))
-        for x in pedir(fuente, "/ticker/24hr")
-    }
+def bajar(sym, tf, fuente):
+    if fuente == "KuCoin":
+        if tf == "1w":
+            return armar_semanal(bajar(sym, "1d", fuente))
+        k = get_exchange().fetch_ohlcv(sym, timeframe=tf, limit=VELAS)
+    else:
+        k = pedir(fuente, "/klines", symbol=sym.replace("/", ""), interval=tf, limit=TOPE[fuente])
+    return np.array([[float(v) for v in x[:5]] for x in k]).reshape(-1, 5)
 
 
-def turno(tf, ahora):
-    """Número de la vela en curso. Mientras no cambie, no hace falta volver a descargar."""
-    return (ahora - (LUNES if tf == "1S" else 0)) // TFS[tf][1]
+def armar_semanal(d):
+    """Arma las velas semanales (lunes a domingo) con las diarias."""
+    sem = (d[:, 0] - LUNES) // DURACION["1w"]
+    cortes = np.flatnonzero(np.r_[True, sem[1:] != sem[:-1]])
+    if len(d) >= VELAS - 1 and len(cortes) > 1:  # la primera semana quedó cortada
+        d, cortes = d[cortes[1]:], cortes[1:] - cortes[1]
+        sem = (d[:, 0] - LUNES) // DURACION["1w"]
+    fines = np.r_[cortes[1:], len(d)]
+    return np.array([[sem[a] * DURACION["1w"] + LUNES, d[a, 1], d[a:b, 2].max(), d[a:b, 3].min(), d[b - 1, 4]]
+                     for a, b in zip(cortes, fines)], dtype=float).reshape(-1, 5)
 
 
-def bajar(fuente, s, tf, ahora):
-    k = pedir(fuente, "/klines", symbol=s, interval=TFS[tf][0], limit=VELAS)
-    k = [x for x in k if x[6] < ahora]
-    a = np.array([[float(x[i]) for i in (0, 1, 2, 3, 4, 5)] for x in k]).reshape(-1, 6)
-    M["velas"][(fuente, s, tf)] = (turno(tf, ahora), a)
-
-
-# ───────────────────────── Indicadores (iguales a los de TradingView) ─────────────────────────
+# ─────────────────────────────────────────────
+# INDICADORES (mismas fórmulas que en TradingView)
+# ─────────────────────────────────────────────
 def suavizar(x, n, alfa):
     sal = [NAN] * len(x)
     ini = next((i for i, v in enumerate(x) if v == v), len(x))
@@ -133,79 +167,38 @@ def rma(x, n):
 
 def dema(x, n):
     e1 = ema(x, n)
-    e2 = ema(e1, n)
-    return [2 * a - b for a, b in zip(e1, e2)]
-
-
-def resta(a, b):
-    return [x - y for x, y in zip(a, b)]
+    return [2 * a - b for a, b in zip(e1, ema(e1, n))]
 
 
 def macd_pro(c):
-    linea = resta(dema(c, 12), dema(c, 26))
-    h = resta(linea, ema(linea, 9))
-    if len(h) < 3 or h[-3] != h[-3]:
-        return 0, False, None
-    h2, h1, h0 = h[-3:]
-    d = 1 if h0 > 0 else -1
-    sube = h0 > h1
-    largo = (h0 > 0 >= h1) or (sube and h1 < h2 and h0 < 0)
-    corto = (h0 < 0 <= h1) or (h0 < h1 and h1 > h2 and h0 > 0)
-    return d, sube if d == 1 else not sube, "L" if largo else "S" if corto else None
+    linea = [a - b for a, b in zip(dema(c, 12), dema(c, 26))]
+    return [a - b for a, b in zip(linea, ema(linea, 9))]
 
 
-def macd_macro(c):
-    linea = resta(ema(c, 12), ema(c, 26))
-    sig = ema(linea, 9)
-    if not c or sig[-1] != sig[-1]:
-        return 0
-    return 1 if linea[-1] > sig[-1] else -1
+def rsi_pro(c):
+    dif = [NAN] + [b - a for a, b in zip(c, c[1:])]
+    sube = rma([NAN if x != x else max(x, 0) for x in dif], 14)
+    baja = rma([NAN if x != x else max(-x, 0) for x in dif], 14)
+    return dema([NAN if a != a else 100.0 if b == 0 else 100 - 100 / (1 + a / b) for a, b in zip(sube, baja)], 5)
 
 
-def rsi_pro(c, v):
-    if len(c) < 50:
-        return 0, False, NAN, []
-    d = [NAN] + resta(c[1:], c[:-1])
-    sube = rma([max(x, 0) if x == x else NAN for x in d], 14)
-    baja = rma([max(-x, 0) if x == x else NAN for x in d], 14)
-    crudo = [NAN if a != a else 100.0 if b == 0 else 100 - 100 / (1 + a / b) for a, b in zip(sube, baja)]
-    r = dema(crudo, 5)
-    if r[-21] != r[-21]:
-        return 0, False, NAN, []
-    u, a = np.array(r[-20:]), np.array(r[-21:-1])
-    vol = np.array(v[-20:])
-    desv = vol.std()
-    z = (vol[-1] - vol.mean()) / desv if desv > 0 else 0
-    r1, r0 = r[-2], r[-1]
-    sen = []
-    if r0 > 50 >= r1 and z > 1.5:
-        sen.append("ALPHA IN")
-    if r0 < u.mean() + 2 * u.std() and r1 >= a.mean() + 2 * a.std():
-        sen.append("agotamiento arriba")
-    if r0 > u.mean() - 2 * u.std() and r1 <= a.mean() - 2 * a.std():
-        sen.append("agotamiento abajo")
-    lado = 1 if r0 > 50 else -1
-    return lado, (r0 > r1) if lado == 1 else (r0 < r1), r0, sen
-
-
-def estructura(o, h, l, c, izq, der, max_act):
-    """Devuelve la dirección (1 alcista, -1 bajista, 0 lateral) y las zonas activas."""
-    n = len(c)
-    tr = [h[i] - l[i] if i == 0 else max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1])) for i in range(n)]
+def estructura(k, izq, der, max_act=2):
+    """Dirección vela por vela (1 alcista, -1 bajista, 0 lateral) y zonas activas al final."""
+    o, h, l, c = (k[:, i].tolist() for i in range(1, 5))
+    tr = [h[i] - l[i] if i == 0 else max(h[i] - l[i], abs(h[i] - c[i - 1]), abs(l[i] - c[i - 1])) for i in range(len(c))]
     atr = rma(tr, 14)
-    zonas = []  # [lado, arriba, abajo, nombre]; lado 1 = resistencia, -1 = soporte
+    zonas, dires = [], []
     max_ant = max_ult = max_base = min_ant = min_ult = min_base = NAN
     max_vivo = max_hecho = min_vivo = min_hecho = False
-    dire = 0
 
-    def agregar(lado, arriba, abajo, nombre):
-        zonas.append([lado, arriba, abajo, nombre])
+    def agregar(lado, arriba, abajo):
+        zonas.append((lado, arriba, abajo))
         mismas = [z for z in zonas if z[0] == lado]
         if len(mismas) > max_act:
             zonas.remove(mismas[0])
 
-    for i in range(n):
-        p, a, cie = i - der, atr[i], c[i]
+    for i in range(len(c)):
+        p, a = i - der, atr[i]
         if p >= izq:
             hp, lp = h[p], l[p]
             if hp >= max(h[p - izq:p]) and hp > max(h[p + 1:i + 1]):
@@ -216,252 +209,208 @@ def estructura(o, h, l, c, izq, der, max_act):
                 min_ant, min_ult = min_ult, lp
                 min_base = lp + max(min(min(o[p], c[p]) - lp, a), a * 0.15)
                 min_vivo, min_hecho = True, False
-        if cie > max_ult:
+        if c[i] > max_ult:
             max_vivo = False
-        if cie < min_ult:
+        if c[i] < min_ult:
             min_vivo = False
-        # Un cierre del otro lado rompe la zona
-        zonas[:] = [z for z in zonas if not (cie > z[1] if z[0] == 1 else cie < z[2])]
+        zonas[:] = [z for z in zonas if not (c[i] > z[1] if z[0] == 1 else c[i] < z[2])]
         baja = max_ult < max_ant and min_ult < min_ant and max_vivo
         sube = max_ult > max_ant and min_ult > min_ant and min_vivo
-        dire = 1 if sube else -1 if baja else 0
-        if dire:
+        dires.append(1 if sube else -1 if baja else 0)
+        if dires[-1]:
             if not max_hecho and max_vivo:
-                agregar(1, max_ult, max_base, "Máx. más alto" if sube else "Máx. más bajo")
+                agregar(1, max_ult, max_base)
                 max_hecho = True
             if not min_hecho and min_vivo:
-                agregar(-1, min_base, min_ult, "Mín. más alto" if sube else "Mín. más bajo")
+                agregar(-1, min_base, min_ult)
                 min_hecho = True
-    return dire, zonas
+    return np.array(dires, dtype=int), zonas
 
 
-def calcular(fuente, s, tf, izq, der, max_act):
-    clave = (fuente, s, tf)
-    if clave not in M["velas"]:
+# ─────────────────────────────────────────────
+# ÚLTIMA CONFLUENCIA (regla del indicador de TradingView)
+# ─────────────────────────────────────────────
+def analizar(sym, fuente, tf, usadas, minimo, izq, der):
+    ahora = int(time.time() * 1000)
+    k = {x: bajar(sym, x, fuente) for x in {tf, *usadas}}
+    if len(k[tf]) < 3:
         return None
-    marca, a = M["velas"][clave]
-    firma = (marca, izq, der, max_act)
-    previo = M["calc"].get(clave)
-    if previo and previo[0] == firma:
-        return previo[1]
-    o, h, l, c, v = (a[:, i].tolist() for i in range(1, 6))
-    res = {
-        "est": estructura(o, h, l, c, izq, der, max_act),
-        "macd": macd_pro(c),
-        "rsi": rsi_pro(c, v),
-        "macro": macd_macro(c) if tf == "1S" else 0,
+
+    est, zonas, cierres, inicio = {}, {}, {}, 0
+    for x in usadas:
+        cerr = k[x][k[x][:, 0] + DURACION[x] <= ahora]
+        est[x], zonas[x] = estructura(cerr, izq, der[x])
+        cierres[x] = cerr[:, 0] + DURACION[x]
+        if len(k[x]) >= TOPE[fuente] - 1 and x != "1w":
+            inicio = max(inicio, k[x][0, 0])
+
+    # La confluencia solo cambia cuando cierra una vela de las temporalidades usadas. Si el gráfico
+    # es más chico, alcanza con recorrer la menor de ellas; así se ve más historia.
+    menor = min(usadas, key=DURACION.get)
+    grilla = k[tf] if DURACION[tf] >= DURACION[menor] else k[menor]
+    grilla = grilla[grilla[:, 0] >= inicio]
+    t = grilla[:, 0]
+    suma_f, suma_c, actual = np.zeros(len(t), int), np.zeros(len(t), int), {}
+    for x in usadas:
+        if DURACION[x] >= DURACION[tf]:
+            hasta = t
+        else:  # temporalidad menor que la del gráfico: usa su última vela, como el script
+            hasta = np.minimum(t + DURACION[tf] - DURACION[x], ahora)
+        pos = np.searchsorted(cierres[x], hasta, side="right") - 1
+        d = np.where(pos >= 0, est[x][pos], 0) if len(est[x]) else np.zeros(len(t), int)
+        actual[x] = int(d[-1])
+        suma_f += d == 1
+        suma_c += d == -1
+    conf = np.where((suma_f >= minimo) & (suma_c == 0), 1, np.where((suma_c >= minimo) & (suma_f == 0), -1, 0))
+
+    precio = k[tf][-1, 4]
+    # Precio cuando aparece la señal: apertura si usa datos ya cerrados, cierre si espera velas menores
+    precios = grilla[:, 1] if all(DURACION[x] >= DURACION[tf] for x in usadas) else grilla[:, 4]
+    fecha = lambda ms: pd.Timestamp(int(ms), unit="ms", tz="America/Argentina/Buenos_Aires").strftime("%d/%m/%Y %H:%M")
+    ult = {"lado": 0, "desde": "-", "hasta": "-", "vigente": False, "entrada": NAN, "mov": NAN}
+    con = np.flatnonzero(conf)
+    if len(con):
+        fin = ini = con[-1]
+        while ini > 0 and conf[ini - 1] == conf[fin]:
+            ini -= 1
+        vigente = fin == len(conf) - 1
+        salida = precio if vigente else precios[fin + 1]
+        ult = {"lado": int(conf[fin]), "desde": fecha(t[ini]), "hasta": "-" if vigente else fecha(t[fin + 1]),
+               "vigente": vigente, "entrada": precios[ini],
+               "mov": (salida / precios[ini] - 1) * 100 * int(conf[fin])}
+
+    alto, bajo = k[tf][-1, 2], k[tf][-1, 3]
+    toca = {z[0] for x in usadas for z in zonas[x] if alto >= z[2] and bajo <= z[1]}
+    c = k[tf][:, 4].tolist()
+    return {"ult": ult, "actual": actual, "precio": precio, "toca": toca,
+            "macd": macd_pro(c)[-2:], "rsi": rsi_pro(c)[-2:]}
+
+
+def sube_baja(par):
+    if par[0] != par[0] or par[1] != par[1]:
+        return "SIN DATOS"
+    return "SUBE 🟢" if par[1] > par[0] else "BAJA 🔴"
+
+
+TXT = {1: "ALCISTA 🟢", -1: "BAJISTA 🔴", 0: "LATERAL ⚪"}
+NOMBRE = {v: n for n, v in TF_OPTIONS.items()}
+
+
+def fila(sym, tf, r):
+    u, base = r["ult"], sym.split("/")[0]
+    h, rs = r["macd"][-1], r["rsi"][-1]
+    sal = {
+        "Activo": base,
+        "Temporalidad": NOMBRE[tf],
+        "Sector": sector(base),
+        "Última confluencia": TXT[u["lado"]] if u["lado"] else "SIN SEÑAL",
+        "Estado": "VIGENTE ✅" if u["vigente"] else "CERRADA ⚪" if u["lado"] else "-",
+        "Desde": u["desde"],
+        "Hasta": u["hasta"],
+        "Precio señal": u["entrada"],
+        "Precio": r["precio"],
+        "A favor %": round(u["mov"], 2),
     }
-    M["calc"][clave] = (firma, res)
-    return res
+    for x in ("1w", "1d", "4h", "1h", "30m"):
+        if x in r["actual"]:
+            sal["Estr. " + NOMBRE[x]] = TXT[r["actual"][x]]
+    sal["Precio en"] = ("SOPORTE Y RESISTENCIA" if len(r["toca"]) == 2 else "SOPORTE" if -1 in r["toca"]
+                        else "RESISTENCIA" if 1 in r["toca"] else "FUERA DE ZONAS")
+    sal["MACD PRO"] = sube_baja(r["macd"])
+    sal["Zona MACD"] = "-" if h != h else "SOBRE 0" if h > 0 else "BAJO 0"
+    sal["RSI PRO"] = sube_baja(r["rsi"])
+    sal["RSI"] = round(rs, 1)
+    return sal
 
 
-# ───────────────────────── Pantalla ─────────────────────────
-st.title("🧭 SLY - Confluencia Binance")
-st.caption("Estructura de máximos y mínimos + MACD PRO + RSI PRO. Solo velas cerradas. No es recomendación de inversión.")
+# ─────────────────────────────────────────────
+# INTERFAZ
+# ─────────────────────────────────────────────
+st.title("🧭 SLY | CONFLUENCIA CRIPTO")
 
 with st.sidebar:
-    st.header("Datos")
-    origen = st.selectbox("Mercado", ["Automático", "Futuros", "Spot"],
-                          help="Automático prueba futuros y, si Binance los bloquea, pasa a spot.")
-    vol_min = st.number_input("Volumen mínimo 24 h (millones USDT)", 0.0, value=0.0, step=5.0,
-                              help="0 = todas. Subirlo acelera mucho la primera carga.")
-    st.header("Confluencia")
-    activas = st.multiselect("Temporalidades", list(TFS), default=list(TFS))
-    min_est = st.slider("Mínimo de acuerdo en estructura", 1, 5, 2,
-                        help="Igual que en TradingView: si una temporalidad está en contra, no hay confluencia.")
-    min_ind = st.slider("Mínimo de acuerdo en MACD y RSI", 1, 5, 3)
-    usar_macro = st.checkbox("Exigir MACD semanal a favor", True,
-                             help="Es el filtro macro del MACD PRO. Las criptos muy nuevas no tienen historia para calcularlo.")
-    with st.expander("Ajustes de estructura"):
+    st.header("⚙️ Radar Ops")
+    etiqueta = st.selectbox("Temporalidad:", list(TF_OPTIONS), index=2)
+    tf = TF_OPTIONS[etiqueta]
+
+    with st.expander("Ajustes de la confluencia"):
+        usadas = st.multiselect("Estructuras que cuentan", ["1w", "1d", "4h", "1h", "30m"], default=["1w", "1d", "4h"],
+                                format_func=NOMBRE.get, help="Tu script usa semanal, diario y 4 horas.")
+        minimo = st.number_input("Temporalidades de acuerdo", 1, 5, 2)
         izq = st.number_input("Velas a la izquierda del giro", 1, 20, 5)
-        max_act = st.number_input("Zonas activas por lado", 1, 10, 2)
-        der = {tf: st.number_input(f"Confirmación {tf}", 1, 20, TFS[tf][2]) for tf in TFS}
+        der = {x: st.number_input(f"Confirmación {NOMBRE[x]} (velas)", 1, 20, 3 if x == "1w" else 5)
+               for x in ("1w", "1d", "4h", "1h", "30m")}
 
-if st.button("🔄 Analizar / actualizar", type="primary"):
-    st.session_state["momento"] = int(time.time() * 1000)
-if "momento" not in st.session_state:
-    st.info("Tocá **Analizar**. La primera carga con todas las criptos puede tardar varios minutos por el límite de "
-            "consultas de Binance; las siguientes solo bajan las velas nuevas.")
-    st.stop()
-if not activas:
-    st.warning("Elegí al menos una temporalidad.")
-    st.stop()
+    if st.button("📡 Sincronizar Mercado"):
+        try:
+            with st.spinner("Buscando criptos…"):
+                lista, ok = fetch_symbols()
+            st.session_state["conf_lista"], st.session_state["conf_avisos"] = lista, ok
+        except ccxt.BaseError as e:
+            st.error(f"No respondieron ni Binance ni KuCoin: {type(e).__name__}")
 
-ahora = st.session_state["momento"]
-activas = [tf for tf in TFS if tf in activas]
-fuente, errores = None, []
-for f in (["Futuros", "Spot"] if origen == "Automático" else [origen]):
-    try:
-        monedas, cot = universo(f), cotizaciones(f, ahora)
-        fuente = f
-        break
-    except Exception as e:
-        errores.append(f"{f}: {e}")
-if fuente is None:
-    st.error("Binance no respondió. " + " | ".join(errores))
-    st.stop()
-if errores:
-    st.warning("Binance bloqueó los futuros desde este servidor (" + errores[0] + "). Uso datos de spot: "
-               "faltan las criptos que solo cotizan en futuros.")
+    if st.session_state.get("conf_lista"):
+        lista = st.session_state["conf_lista"]
+        cuenta = pd.Series([f_ for _, f_ in lista]).value_counts()
+        st.caption(f"{len(lista)} criptos: " + ", ".join(f"{n} de {f_}" for f_, n in cuenta.items()))
+        if st.session_state["conf_avisos"]:
+            st.warning("No respondió " + " | ".join(st.session_state["conf_avisos"]))
+        lote = int(st.number_input("Criptos por lote:", 10, 100, 50))
+        total = -(-len(lista) // lote)
+        elegido = st.selectbox("Lote:", range(total + 1),
+                               format_func=lambda x: f"Lote {x + 1}" if x < total else "TODOS (tarda varios minutos)")
+        if st.button("🚀 ACTUALIZAR Y ACUMULAR", type="primary", disabled=not usadas):
+            grupo = lista if elegido == total else lista[elegido * lote:(elegido + 1) * lote]
+            barra, fallos = st.progress(0.0), []
+            for i, (sym, fuente) in enumerate(grupo):
+                barra.progress((i + 1) / len(grupo), text=f"Analizando {etiqueta}: {sym}")
+                try:
+                    r = analizar(sym, fuente, tf, usadas, int(minimo), int(izq), {x: int(v) for x, v in der.items()})
+                    if r:
+                        st.session_state["conf_resultados"][(tf, sym)] = {**fila(sym, tf, r), "Fuente": fuente}
+                    else:
+                        fallos.append(sym)
+                except (ccxt.BaseError, SinDatos):
+                    fallos.append(sym)
+            st.session_state["conf_fallos"] = fallos
+            st.rerun()
 
-lista = sorted((s for s in monedas if s in cot and cot[s][2] >= vol_min * 1e6), key=lambda s: -cot[s][2])
-bajables = activas + (["1S"] if usar_macro and "1S" not in activas else [])
-faltan = [(s, tf) for s in lista for tf in bajables
-          if M["velas"].get((fuente, s, tf), (-1,))[0] < turno(tf, ahora)]
-fallos = 0
-if faltan:
-    barra = st.progress(0.0, "Descargando velas…")
-    with ThreadPoolExecutor(8) as ex:
-        tareas = [ex.submit(bajar, fuente, s, tf, ahora) for s, tf in faltan]
-        for i, t in enumerate(as_completed(tareas), 1):
-            if t.exception():
-                fallos += 1
-            if i % 10 == 0 or i == len(tareas):
-                barra.progress(i / len(tareas), f"Descargando velas: {i} de {len(tareas)}")
-    barra.empty()
-if fallos:
-    st.warning(f"No se pudieron actualizar {fallos} series de velas. Tocá Analizar para reintentar.")
+    if st.button("🗑️ Limpiar Memoria"):
+        st.session_state["conf_resultados"] = {}
+        st.session_state["conf_fallos"] = []
+        st.rerun()
 
+if st.session_state.get("conf_fallos"):
+    st.warning("Sin datos en la última carga: " + ", ".join(s.split("/")[0] for s in st.session_state["conf_fallos"]))
 
-def acuerdo(valores, minimo, estricto):
-    f, c = valores.count(1), valores.count(-1)
-    if f >= minimo and (c == 0 if estricto else f > c):
-        return 1
-    if c >= minimo and (f == 0 if estricto else c > f):
-        return -1
-    return 0
-
-
-PUNTO = {1: "🟢", -1: "🔴", 0: "⚪"}
-LADO = {1: "LONG", -1: "SHORT", 0: "—"}
-
-
-def icono(d, fuerte):
-    return PUNTO[d] + ("" if d == 0 else " fuerte" if fuerte else " débil")
-
-
-filas, detalle = [], {}
-for s in lista:
-    res = {tf: calcular(fuente, s, tf, int(izq), int(der[tf]), int(max_act)) for tf in bajables}
-    if any(res[tf] is None for tf in activas):
-        continue
-    precio, cambio, vol = cot[s]
-    est = [res[tf]["est"][0] for tf in activas]
-    mac = [res[tf]["macd"][0] for tf in activas]
-    rsi = [res[tf]["rsi"][0] for tf in activas]
-    macro = res["1S"]["macro"] if res.get("1S") else 0
-    ce = acuerdo(est, min_est, True)
-    cm, cr = acuerdo(mac, min_ind, False), acuerdo(rsi, min_ind, False)
-    if usar_macro and macro != cm:
-        cm = 0
-    if ce == 0:
-        nivel = "Sin confluencia"
-    elif cm == ce and cr == ce:
-        nivel = "COMPLETA"
-    elif cm == ce:
-        nivel = "Estructura + MACD"
-    elif cr == ce:
-        nivel = "Estructura + RSI"
-    else:
-        nivel = "Solo estructura"
-    sop = [tf for tf in activas if any(z[0] == -1 and z[2] <= precio <= z[1] for z in res[tf]["est"][1])]
-    rst = [tf for tf in activas if any(z[0] == 1 and z[2] <= precio <= z[1] for z in res[tf]["est"][1])]
-    zona = " | ".join(x for x in ("Soporte " + ", ".join(sop) if sop else "",
-                                  "Resistencia " + ", ".join(rst) if rst else "") if x) or "Fuera de zonas"
-    sen = []
-    for tf in activas:
-        g = res[tf]["macd"][2]
-        if g and (not usar_macro or macro == (1 if g == "L" else -1)):
-            sen.append(f"{tf}: giro MACD {'long' if g == 'L' else 'short'}")
-        sen += [f"{tf}: RSI {x}" for x in res[tf]["rsi"][3]]
-    fila = {
-        "Cripto": monedas[s], "Lado": LADO[ce], "Confluencia": nivel,
-        "Puntaje": sum(est) + sum(mac) + sum(rsi),
-        "Zona a favor": "⭐" if (ce == 1 and sop) or (ce == -1 and rst) else "",
-        "Precio": precio, "24h %": cambio, "Volumen (M)": vol / 1e6, "Precio en": zona,
-        "MACD semanal": PUNTO[macro],
-    }
-    for tf in activas:
-        fila[f"Estr. {tf}"] = PUNTO[res[tf]["est"][0]]
-    for tf in activas:
-        fila[f"MACD {tf}"] = icono(*res[tf]["macd"][:2])
-    for tf in activas:
-        d, fuerte, valor, _ = res[tf]["rsi"]
-        fila[f"RSI {tf}"] = PUNTO[d] + ("" if valor != valor else f" {valor:.0f} " + ("fuerte" if fuerte else "débil"))
-    fila["Señales última vela"] = " · ".join(sen)
-    filas.append(fila)
-    detalle[monedas[s]] = (precio, res)
-
-if not filas:
-    st.warning("No quedó ninguna cripto con datos. Bajá el volumen mínimo o reintentá.")
+datos = [v for (t_, _), v in st.session_state["conf_resultados"].items() if t_ == tf]
+if not datos:
+    st.info(f"👈 Sincronizá el mercado y analizá un lote en {etiqueta}.")
     st.stop()
 
-df = pd.DataFrame(filas)
-orden = {"COMPLETA": 0, "Estructura + MACD": 1, "Estructura + RSI": 2, "Solo estructura": 3, "Sin confluencia": 4}
-df = (df.assign(_o=df["Confluencia"].map(orden), _p=df["Puntaje"].abs())
-      .sort_values(["_o", "_p", "Volumen (M)"], ascending=[True, False, False]).drop(columns=["_o", "_p"]))
+df = pd.DataFrame(datos)
+vig = df[df["Estado"] == "VIGENTE ✅"]
 
-k = st.columns(5)
-k[0].metric("Criptos analizadas", len(df))
-k[1].metric("LONG completa", int(((df["Lado"] == "LONG") & (df["Confluencia"] == "COMPLETA")).sum()))
-k[2].metric("SHORT completa", int(((df["Lado"] == "SHORT") & (df["Confluencia"] == "COMPLETA")).sum()))
-k[3].metric("En zona a favor", int((df["Zona a favor"] == "⭐").sum()))
-k[4].metric("Mercado", fuente)
-st.caption("Datos de las " + pd.Timestamp(ahora, unit="ms", tz="America/Argentina/Buenos_Aires").strftime("%d/%m/%Y %H:%M")
-           + " (hora argentina)")
+st.subheader(f"📊 CONFLUENCIAS VIGENTES ({etiqueta})")
+for lado, clase in (("ALCISTA 🟢", "alcista"), ("BAJISTA 🔴", "bajista")):
+    g = vig[vig["Última confluencia"] == lado]
+    st.markdown(f"**{lado}: {len(g)}**")
+    cols = st.columns(3)
+    for i, (sec, act) in enumerate(g.groupby("Sector")["Activo"]):
+        cols[i % 3].markdown(f"<div class='caja {clase}'><div class='titulo'>{sec}: {len(act)}</div>"
+                             f"<div style='font-size:0.85em;'>{', '.join(act)}</div></div>", unsafe_allow_html=True)
 
-f = st.columns([1, 2, 1, 1])
-lado = f[0].selectbox("Lado", ["Todos", "LONG", "SHORT"])
-niveles = f[1].multiselect("Confluencia", list(orden), default=list(orden)[:4])
-solo_zona = f[2].checkbox("Solo en zona a favor")
-texto = f[3].text_input("Buscar cripto").strip().upper()
-ver = df[df["Confluencia"].isin(niveles)]
-if lado != "Todos":
-    ver = ver[ver["Lado"] == lado]
-if solo_zona:
-    ver = ver[ver["Zona a favor"] == "⭐"]
-if texto:
-    ver = df[df["Cripto"].str.contains(texto, regex=False)]
-
-st.dataframe(ver, hide_index=True, height=560, column_config={
-    "Cripto": st.column_config.TextColumn(pinned=True),
-    "Precio": st.column_config.NumberColumn(format="%.8g"),
-    "24h %": st.column_config.NumberColumn(format="%.2f"),
-    "Volumen (M)": st.column_config.NumberColumn(format="%.1f"),
-    "Puntaje": st.column_config.NumberColumn(help="Suma de estructura, MACD y RSI en todas las temporalidades. "
-                                                  "Positivo = alcista, negativo = bajista."),
-})
-
-archivo = io.BytesIO()
-palabras = ver.copy()
-for col in palabras.select_dtypes(exclude="number"):
-    for a, b in (("🟢", "Alcista"), ("🔴", "Bajista"), ("⚪", "Neutral"), ("⭐", "SI")):
-        palabras[col] = palabras[col].str.replace(a, b, regex=False)
-palabras.to_excel(archivo, index=False, sheet_name="Confluencia")
-st.download_button("⬇️ Descargar Excel", archivo.getvalue(), "confluencia_binance.xlsx")
-
-st.subheader("Detalle por cripto")
-elegida = st.selectbox("Cripto", list(ver["Cripto"]) or list(df["Cripto"]))
-precio, res = detalle[elegida]
-zonas = [{"Temporalidad": tf, "Tipo": "Resistencia" if z[0] == 1 else "Soporte", "Zona": z[3],
-          "Desde": z[2], "Hasta": z[1],
-          "Distancia %": 0.0 if z[2] <= precio <= z[1] else ((z[2] if precio < z[2] else z[1]) / precio - 1) * 100}
-         for tf in activas for z in res[tf]["est"][1] if not math.isnan(z[1] + z[2])]
-if zonas:
-    st.write(f"Precio: **{precio:.8g}**. Zonas activas, de la más cercana a la más lejana:")
-    st.dataframe(pd.DataFrame(zonas).sort_values("Distancia %", key=abs), hide_index=True, column_config={
-        "Desde": st.column_config.NumberColumn(format="%.8g"),
-        "Hasta": st.column_config.NumberColumn(format="%.8g"),
-        "Distancia %": st.column_config.NumberColumn(format="%.2f")})
-else:
-    st.write("No tiene zonas activas en las temporalidades elegidas.")
-
-with st.expander("Cómo leerlo"):
-    st.markdown("""
-- **Estructura:** 🟢 máximos y mínimos ascendentes, 🔴 descendentes, ⚪ lateral.
-- **MACD:** 🟢 histograma sobre 0, 🔴 bajo 0. *Fuerte* = se aleja de 0. *Débil* = se acerca a 0.
-- **RSI:** 🟢 sobre 50, 🔴 bajo 50. *Fuerte* = se aleja del 50 en esa vela.
-- **COMPLETA:** estructura, MACD y RSI apuntan para el mismo lado.
-- **⭐ Zona a favor:** confluencia alcista con precio en soporte, o bajista con precio en resistencia.
-- Más coincidencias no garantizan ganancia: MACD y RSI salen del mismo precio.
-""")
+st.subheader(f"📋 Última confluencia por cripto ({etiqueta})")
+f = st.columns(3)
+f_lado = f[0].selectbox("Confluencia", ["Todas", "ALCISTA 🟢", "BAJISTA 🔴"])
+f_est = f[1].selectbox("Estado", ["Todos", "VIGENTE ✅", "CERRADA ⚪"])
+f_txt = f[2].text_input("Buscar").strip().upper()
+ver = df
+if f_lado != "Todas":
+    ver = ver[ver["Última confluencia"] == f_lado]
+if f_est != "Todos":
+    ver = ver[ver["Estado"] == f_est]
+if f_txt:
+    ver = ver[ver["Activo"].str.contains(f_txt, regex=False)]
+ver = (ver.assign(_f=pd.to_datetime(ver["Desde"], format="%d/%m/%Y %H:%M", errors="coerce"))
+       .sort_values(["Estado", "_f"], ascending=[False, False]).drop(columns="_f"))
