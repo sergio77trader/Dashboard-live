@@ -24,8 +24,8 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-if "conf_resultados" not in st.session_state:
-    st.session_state["conf_resultados"] = {}
+if "conf_filas" not in st.session_state:
+    st.session_state["conf_filas"] = {}
 
 HORA = 3_600_000
 DURACION = {"30m": HORA // 2, "1h": HORA, "4h": 4 * HORA, "1d": 24 * HORA, "1w": 168 * HORA}
@@ -266,8 +266,8 @@ def analizar(sym, fuente, tf, usadas, minimo, izq, der):
     precio = k[tf][-1, 4]
     # Precio cuando aparece la señal: apertura si usa datos ya cerrados, cierre si espera velas menores
     precios = grilla[:, 1] if all(DURACION[x] >= DURACION[tf] for x in usadas) else grilla[:, 4]
-    fecha = lambda ms: pd.Timestamp(int(ms), unit="ms", tz="America/Argentina/Buenos_Aires").strftime("%d/%m/%Y %H:%M")
-    ult = {"lado": 0, "desde": "-", "hasta": "-", "vigente": False, "entrada": NAN, "mov": NAN}
+    fecha = lambda ms: pd.Timestamp(int(ms), unit="ms", tz="America/Argentina/Buenos_Aires").tz_localize(None)
+    ult = {"lado": 0, "desde": pd.NaT, "hasta": pd.NaT, "vigente": False, "entrada": NAN, "mov": NAN}
     con = np.flatnonzero(conf)
     if len(con):
         fin = ini = con[-1]
@@ -275,7 +275,7 @@ def analizar(sym, fuente, tf, usadas, minimo, izq, der):
             ini -= 1
         vigente = fin == len(conf) - 1
         salida = precio if vigente else precios[fin + 1]
-        ult = {"lado": int(conf[fin]), "desde": fecha(t[ini]), "hasta": "-" if vigente else fecha(t[fin + 1]),
+        ult = {"lado": int(conf[fin]), "desde": fecha(t[ini]), "hasta": pd.NaT if vigente else fecha(t[fin + 1]),
                "vigente": vigente, "entrada": precios[ini],
                "mov": (salida / precios[ini] - 1) * 100 * int(conf[fin])}
 
@@ -296,17 +296,24 @@ TXT = {1: "ALCISTA 🟢", -1: "BAJISTA 🔴", 0: "LATERAL ⚪"}
 NOMBRE = {v: n for n, v in TF_OPTIONS.items()}
 
 
+def hora(f):
+    return "-" if pd.isna(f) else f.strftime("%H:%M")
+
+
 def fila(sym, tf, r):
     u, base = r["ult"], sym.split("/")[0]
     h, rs = r["macd"][-1], r["rsi"][-1]
     sal = {
         "Activo": base,
         "Temporalidad": NOMBRE[tf],
-        "Sector": sector(base),
         "Última confluencia": TXT[u["lado"]] if u["lado"] else "SIN SEÑAL",
+        "Fecha alerta": pd.to_datetime(u["desde"]).floor("D"),
+        "Hora alerta": hora(u["desde"]),
+        "MACD": sube_baja(r["macd"]),
+        "RSI": sube_baja(r["rsi"]),
         "Estado": "VIGENTE ✅" if u["vigente"] else "CERRADA ⚪" if u["lado"] else "-",
-        "Desde": u["desde"],
-        "Hasta": u["hasta"],
+        "Fecha cierre": pd.to_datetime(u["hasta"]).floor("D"),
+        "Hora cierre": hora(u["hasta"]),
         "Precio señal": u["entrada"],
         "Precio": r["precio"],
         "A favor %": round(u["mov"], 2),
@@ -316,10 +323,9 @@ def fila(sym, tf, r):
             sal["Estr. " + NOMBRE[x]] = TXT[r["actual"][x]]
     sal["Precio en"] = ("SOPORTE Y RESISTENCIA" if len(r["toca"]) == 2 else "SOPORTE" if -1 in r["toca"]
                         else "RESISTENCIA" if 1 in r["toca"] else "FUERA DE ZONAS")
-    sal["MACD PRO"] = sube_baja(r["macd"])
     sal["Zona MACD"] = "-" if h != h else "SOBRE 0" if h > 0 else "BAJO 0"
-    sal["RSI PRO"] = sube_baja(r["rsi"])
-    sal["RSI"] = round(rs, 1)
+    sal["Valor RSI"] = round(rs, 1)
+    sal["Sector"] = sector(base)
     return sal
 
 
@@ -367,7 +373,7 @@ with st.sidebar:
                 try:
                     r = analizar(sym, fuente, tf, usadas, int(minimo), int(izq), {x: int(v) for x, v in der.items()})
                     if r:
-                        st.session_state["conf_resultados"][(tf, sym)] = {**fila(sym, tf, r), "Fuente": fuente}
+                        st.session_state["conf_filas"][(tf, sym)] = {**fila(sym, tf, r), "Fuente": fuente}
                     else:
                         fallos.append(sym)
                 except (ccxt.BaseError, SinDatos):
@@ -376,19 +382,21 @@ with st.sidebar:
             st.rerun()
 
     if st.button("🗑️ Limpiar Memoria"):
-        st.session_state["conf_resultados"] = {}
+        st.session_state["conf_filas"] = {}
         st.session_state["conf_fallos"] = []
         st.rerun()
 
 if st.session_state.get("conf_fallos"):
     st.warning("Sin datos en la última carga: " + ", ".join(s.split("/")[0] for s in st.session_state["conf_fallos"]))
 
-datos = [v for (t_, _), v in st.session_state["conf_resultados"].items() if t_ == tf]
+datos = [v for (t_, _), v in st.session_state["conf_filas"].items() if t_ == tf]
 if not datos:
     st.info(f"👈 Sincronizá el mercado y analizá un lote en {etiqueta}.")
     st.stop()
 
 df = pd.DataFrame(datos)
+for c in ("Fecha alerta", "Fecha cierre"):
+    df[c] = pd.to_datetime(df[c])
 vig = df[df["Estado"] == "VIGENTE ✅"]
 
 st.subheader(f"📊 CONFLUENCIAS VIGENTES ({etiqueta})")
@@ -412,5 +420,29 @@ if f_est != "Todos":
     ver = ver[ver["Estado"] == f_est]
 if f_txt:
     ver = ver[ver["Activo"].str.contains(f_txt, regex=False)]
-ver = (ver.assign(_f=pd.to_datetime(ver["Desde"], format="%d/%m/%Y %H:%M", errors="coerce"))
-       .sort_values(["Estado", "_f"], ascending=[False, False]).drop(columns="_f"))
+ver = ver.sort_values(["Estado", "Fecha alerta", "Hora alerta"], ascending=False)
+
+
+def colorear(v):
+    v = str(v)
+    if any(x in v for x in ("ALCISTA", "SUBE", "VIGENTE")) or v in ("SOBRE 0", "SOPORTE"):
+        return "background-color: #C8E6C9; color: #1B5E20; font-weight: bold;"
+    if any(x in v for x in ("BAJISTA", "BAJA")) or v in ("BAJO 0", "RESISTENCIA"):
+        return "background-color: #FFCDD2; color: #B71C1C; font-weight: bold;"
+    return ""
+
+
+textos = [c for c in ver.columns if c.startswith(("Última", "Estado", "Estr.", "Precio en", "MACD", "Zona", "RSI"))]
+st.dataframe(ver.style.map(colorear, subset=textos)
+             .format({"Precio señal": "{:.6g}", "Precio": "{:.6g}", "A favor %": "{:.2f}", "Valor RSI": "{:.1f}",
+                      "Fecha alerta": "{:%d/%m/%Y}", "Fecha cierre": "{:%d/%m/%Y}"}, na_rep="-"),
+             hide_index=True, height=600)
+
+archivo = io.BytesIO()
+with pd.ExcelWriter(archivo, engine="openpyxl", datetime_format="DD/MM/YYYY") as libro:
+    ver.to_excel(libro, index=False, sheet_name="Confluencia")
+st.download_button("⬇️ Descargar Excel", archivo.getvalue(), f"confluencia_{tf}.xlsx")
+
+st.caption("Estructura calculada con velas cerradas. Fecha y hora de alerta: cuándo empezó la confluencia. MACD (PRO) y RSI (PRO) comparan la vela actual con la anterior, así que "
+           "pueden cambiar hasta el cierre; son solo informativos. 'A favor %' es cuánto se movió el precio en la dirección "
+           "de la confluencia, sin costos. Hora argentina. No es recomendación de inversión.")
